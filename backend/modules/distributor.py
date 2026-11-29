@@ -185,6 +185,9 @@ class ContentDistributor:
         conn = get_connection()
         cursor = conn.cursor()
 
+        if target_date_only is None:
+            target_date_only = datetime.now().strftime("%Y-%m-%d")
+
         if campaign.get("auto_upload") == 0:
             conn.close()
             log_campaign_event(campaign.get("id", 0), "INFO", "distribute", f"Chiến dịch #{campaign.get('id', 0)} tắt 'Tự động tải lên TikTok' -> Bỏ qua lập lịch đăng cho video #{video_id} (Part {part_number}).")
@@ -587,9 +590,9 @@ class ContentDistributor:
                 # 2. Các task đã đăng thành công trong 48 giờ qua của profile này VÀ các profile cùng nick
                 two_days_ago = (now - timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S")
                 cur.execute(f"""
-                    SELECT uploaded_at FROM upload_tasks
+                    SELECT COALESCE(uploaded_at, scheduled_time) FROM upload_tasks
                     WHERE gpm_profile_id IN ({ph}) AND status = 'completed'
-                      AND uploaded_at >= ?
+                      AND COALESCE(uploaded_at, scheduled_time) >= ?
                 """, (*linked_ids, two_days_ago))
                 for row in cur.fetchall():
                     if row[0]:
@@ -746,29 +749,29 @@ class ContentDistributor:
             try: clean_gpm_ids.append(int(gid))
             except Exception: pass
 
-        target_date = None
+        # CHỈ LẤP ĐẦY DUY NHẤT HÔM NAY:
+        # Nếu hôm nay còn slot trống -> Bù video từ kho vào các slot trống hôm nay.
+        # Nếu hôm nay đã kín lịch -> Dừng ngay, tuyệt đối không gối đầu sang ngày mai để ngày mai ưu tiên video mới.
+        target_date = now.strftime("%Y-%m-%d")
+        has_slot_today = False
         random_delay = campaign.get("random_delay_minutes", 10)
-        for day_offset in range(30):
-            check_date = (now + timedelta(days=day_offset)).strftime("%Y-%m-%d")
-            for gid in clean_gpm_ids:
-                p_sched, p_limit, p_min_int = self._get_effective_schedule_params(campaign, gid)
-                slot_t = self._calculate_next_post_time(
-                    p_sched,
-                    random_delay,
-                    profile_id=gid,
-                    min_interval_minutes=p_min_int,
-                    enforce_farm_stagger=False,
-                    daily_limit=p_limit,
-                    target_date_only=check_date
-                )
-                if slot_t and slot_t.startswith(check_date):
-                    target_date = check_date
-                    break
-            if target_date:
+        for gid in clean_gpm_ids:
+            p_sched, p_limit, p_min_int = self._get_effective_schedule_params(campaign, gid)
+            slot_t = self._calculate_next_post_time(
+                p_sched,
+                random_delay,
+                profile_id=gid,
+                min_interval_minutes=p_min_int,
+                enforce_farm_stagger=False,
+                daily_limit=p_limit,
+                target_date_only=target_date
+            )
+            if slot_t and slot_t.startswith(target_date):
+                has_slot_today = True
                 break
 
-        if not target_date:
-            # Tất cả các ngày trong 30 ngày tới đều đã kín lịch
+        if not has_slot_today:
+            # Hôm nay đã kín lịch cho tất cả các nick -> Dừng ngay
             return 0
 
         scheduled_count = 0

@@ -779,17 +779,6 @@ class BackgroundScheduler:
             if gpm_id in dispatched_profiles or is_profile_busy(gpm_id):
                 continue
 
-            # 1. Bảo vệ chỉ số 30 phút đầu (First 30 Minutes Rule / Peak Traffic Guard):
-            # Tuyệt đối không đăng vào khung giờ chết ban đêm (00:00 - 06:45) khi lượng người dùng hoạt động thấp nhất.
-            current_hour = now_dt.hour
-            if 0 <= current_hour < 7:
-                morning_slot = now_dt.replace(hour=7, minute=15, second=0) + timedelta(minutes=random.randint(0, 45))
-                morning_str = morning_slot.strftime("%Y-%m-%d %H:%M:%S")
-                cursor.execute("UPDATE upload_tasks SET scheduled_time = ? WHERE id = ?", (morning_str, cand["id"]))
-                conn.commit()
-                log_event("INFO", f"[UPLOAD WORKER] 🌙 Khung giờ chết ({current_hour:02d}:{now_dt.minute:02d}). Tự động hoãn Task #{cand['id']} tới khung giờ vàng buổi sáng ({morning_str}) để tối ưu tương tác 30 phút đầu.")
-                continue
-
             # Khóa tuần tự Part (Series Sequencing Lock):
             # Nếu task này là Part 2, Part 3... thì BẮT BUỘC các Part trước của cùng video_id phải đã đăng thành công ('completed')
             if cand_part_num > 1:
