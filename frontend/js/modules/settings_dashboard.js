@@ -683,9 +683,9 @@ function getFilteredAiLogs() {
         } else if (aiSortField === 'duration_ms') {
             res = (a.duration_ms || 0) - (b.duration_ms || 0);
         } else if (aiSortField === 'model') {
-            res = (a.model || '').localeCompare(b.model || '');
+            res = (a.model || '').localeCompare(b.model || '', undefined, { numeric: true });
         } else if (aiSortField === 'task') {
-            res = (a.task || '').localeCompare(b.task || '');
+            res = (a.task || '').localeCompare(b.task || '', undefined, { numeric: true });
         }
         return aiSortDirection === 'asc' ? res : -res;
     });

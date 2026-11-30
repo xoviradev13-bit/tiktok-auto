@@ -284,13 +284,17 @@ class GPMClient:
 
         return False
 
-    def list_groups(self) -> Dict[str, str]:
-        """Lấy danh sách nhóm từ GPMLogin API (ánh xạ group_id -> group_name)"""
+    def list_groups(self, max_age_seconds: float = 60.0) -> Dict[str, str]:
+        """Lấy danh sách nhóm từ GPMLogin API (ánh xạ group_id -> group_name) với bộ nhớ đệm"""
+        now = time.time()
+        if hasattr(self, '_cached_group_map') and self._cached_group_map and (now - getattr(self, '_last_group_map_time', 0) < max_age_seconds):
+            return self._cached_group_map
+
         base = self.discover_api_base()
         if not base:
-            return {}
+            return getattr(self, '_cached_group_map', {}) or {}
         try:
-            r = requests.get(f"{base}/groups?page=1&per_page=200", timeout=4)
+            r = requests.get(f"{base}/groups?page=1&per_page=200", timeout=2.5)
             if r.status_code == 200:
                 data = r.json()
                 raw_d = data.get("data", []) if isinstance(data, dict) else data
@@ -306,10 +310,12 @@ class GPMClient:
                     gname = str(g.get("name") or g.get("group_name") or "").strip()
                     if gid and gname:
                         g_map[gid] = gname
+                self._cached_group_map = g_map
+                self._last_group_map_time = now
                 return g_map
         except Exception:
             pass
-        return {}
+        return getattr(self, '_cached_group_map', {}) or {}
 
     def get_profiles(self) -> List[Dict[str, Any]]:
         """Lấy toàn bộ danh sách profile từ GPMLogin (hỗ trợ phân trang đầy đủ cho 1.000+ accounts)"""

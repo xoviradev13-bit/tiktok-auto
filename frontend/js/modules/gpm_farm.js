@@ -107,6 +107,21 @@ function getProfileGroupName(p) {
 }
 
 async function loadGpmProfiles() {
+    const tbody = document.getElementById('gpmTableBody');
+    if (tbody && (!cachedGpmProfiles || cachedGpmProfiles.length === 0)) {
+        tbody.innerHTML = `
+            <tr>
+                <td colspan="14" class="text-center py-5 text-muted" style="vertical-align: middle;">
+                    <div style="display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 35px 0;">
+                        <i class="fa-solid fa-spinner fa-spin text-cyan" style="font-size: 28px;"></i>
+                        <span style="font-size: 14px; font-weight: 600; color: #fff;">Đang nạp danh sách tài khoản GPMLogin...</span>
+                        <span style="font-size: 12px; color: var(--text-muted);">Đang kết nối cơ sở dữ liệu và tải số liệu tài khoản...</span>
+                    </div>
+                </td>
+            </tr>
+        `;
+    }
+
     try {
         await loadProxyPool();
         const res = await fetch('/api/gpm/profiles');
@@ -139,7 +154,7 @@ function populateGpmGroupAndCampaignFilters() {
             }
         });
 
-        const sortedGroups = Array.from(groupsSet).sort((a, b) => a.localeCompare(b, 'vi', { sensitivity: 'base' }));
+        const sortedGroups = Array.from(groupsSet).sort((a, b) => a.localeCompare(b, 'vi', { numeric: true, sensitivity: 'base' }));
         let groupHtml = `<option value="ALL">Tất cả nhóm</option>`;
         if (hasUngrouped) {
             groupHtml += `<option value="UNGROUPED">Chưa phân nhóm</option>`;
@@ -173,7 +188,7 @@ function populateGpmGroupAndCampaignFilters() {
             }
         });
 
-        const sortedCampaigns = Array.from(campaignsSet).sort((a, b) => a.localeCompare(b, 'vi', { sensitivity: 'base' }));
+        const sortedCampaigns = Array.from(campaignsSet).sort((a, b) => a.localeCompare(b, 'vi', { numeric: true, sensitivity: 'base' }));
         let campHtml = `<option value="ALL">Tất cả chiến dịch</option>`;
         if (hasUnassigned) {
             campHtml += `<option value="UNASSIGNED">Chưa gán chiến dịch</option>`;
@@ -395,15 +410,15 @@ async function exportGpmProfilesCsv() {
         if (gpmSortField === 'followers_count') {
             res = (a.followers_count || 0) - (b.followers_count || 0);
         } else if (gpmSortField === 'name') {
-            res = (a.name || '').localeCompare(b.name || '', 'vi', { sensitivity: 'base' });
+            res = (a.name || '').localeCompare(b.name || '', 'vi', { numeric: true, sensitivity: 'base' });
         } else if (gpmSortField === 'group_name') {
-            res = getProfileGroupName(a).localeCompare(getProfileGroupName(b), 'vi', { sensitivity: 'base' });
+            res = getProfileGroupName(a).localeCompare(getProfileGroupName(b), 'vi', { numeric: true, sensitivity: 'base' });
         } else if (gpmSortField === 'total_views') {
             res = (a.total_views || 0) - (b.total_views || 0);
         } else if (gpmSortField === 'campaign_name' || gpmSortField === 'campaign') {
-            res = (a.campaign_name || '').localeCompare(b.campaign_name || '', 'vi', { sensitivity: 'base' });
+            res = (a.campaign_name || '').localeCompare(b.campaign_name || '', 'vi', { numeric: true, sensitivity: 'base' });
         } else if (gpmSortField === 'tiktok_username') {
-            res = (a.tiktok_username || '').localeCompare(b.tiktok_username || '', 'vi', { sensitivity: 'base' });
+            res = (a.tiktok_username || '').localeCompare(b.tiktok_username || '', 'vi', { numeric: true, sensitivity: 'base' });
         } else if (gpmSortField === 'eligible_10k') {
             const ea = isProfileEligible(a) ? 1 : 0;
             const eb = isProfileEligible(b) ? 1 : 0;
@@ -430,11 +445,13 @@ async function exportGpmProfilesCsv() {
             };
             res = flopWeight(a) - flopWeight(b);
         } else if (gpmSortField === 'notify_status') {
-            res = (a.notify_status || 'tracking').localeCompare(b.notify_status || 'tracking');
+            res = (a.notify_status || 'tracking').localeCompare(b.notify_status || 'tracking', 'vi', { numeric: true, sensitivity: 'base' });
         } else if (gpmSortField === 'country') {
-            res = (a.country || '').localeCompare(b.country || '');
+            res = (a.country || '').localeCompare(b.country || '', 'vi', { numeric: true, sensitivity: 'base' });
+        } else if (gpmSortField === 'raw_proxy' || gpmSortField === 'proxy_ip') {
+            res = (a.raw_proxy || '').localeCompare(b.raw_proxy || '', undefined, { numeric: true });
         } else if (gpmSortField === 'last_checked') {
-            res = (a.last_checked || '').localeCompare(b.last_checked || '');
+            res = (a.last_checked || '').localeCompare(b.last_checked || '', undefined, { numeric: true });
         }
         return gpmSortDirection === 'asc' ? res : -res;
     });
@@ -608,15 +625,15 @@ function renderGpmProfilesTable() {
         if (gpmSortField === 'followers_count') {
             res = (a.followers_count || 0) - (b.followers_count || 0);
         } else if (gpmSortField === 'name') {
-            res = (a.name || '').localeCompare(b.name || '', 'vi', { sensitivity: 'base' });
+            res = (a.name || '').localeCompare(b.name || '', 'vi', { numeric: true, sensitivity: 'base' });
         } else if (gpmSortField === 'group_name') {
-            res = getProfileGroupName(a).localeCompare(getProfileGroupName(b), 'vi', { sensitivity: 'base' });
+            res = getProfileGroupName(a).localeCompare(getProfileGroupName(b), 'vi', { numeric: true, sensitivity: 'base' });
         } else if (gpmSortField === 'total_views') {
             res = (a.total_views || 0) - (b.total_views || 0);
         } else if (gpmSortField === 'campaign_name' || gpmSortField === 'campaign') {
-            res = (a.campaign_name || '').localeCompare(b.campaign_name || '', 'vi', { sensitivity: 'base' });
+            res = (a.campaign_name || '').localeCompare(b.campaign_name || '', 'vi', { numeric: true, sensitivity: 'base' });
         } else if (gpmSortField === 'tiktok_username') {
-            res = (a.tiktok_username || '').localeCompare(b.tiktok_username || '', 'vi', { sensitivity: 'base' });
+            res = (a.tiktok_username || '').localeCompare(b.tiktok_username || '', 'vi', { numeric: true, sensitivity: 'base' });
         } else if (gpmSortField === 'eligible_10k') {
             const ea = isProfileEligible(a) ? 1 : 0;
             const eb = isProfileEligible(b) ? 1 : 0;
@@ -643,13 +660,13 @@ function renderGpmProfilesTable() {
             };
             res = flopWeight(a) - flopWeight(b);
         } else if (gpmSortField === 'notify_status') {
-            res = (a.notify_status || 'tracking').localeCompare(b.notify_status || 'tracking');
+            res = (a.notify_status || 'tracking').localeCompare(b.notify_status || 'tracking', 'vi', { numeric: true, sensitivity: 'base' });
         } else if (gpmSortField === 'country') {
-            res = (a.country || '').localeCompare(b.country || '');
+            res = (a.country || '').localeCompare(b.country || '', 'vi', { numeric: true, sensitivity: 'base' });
         } else if (gpmSortField === 'raw_proxy' || gpmSortField === 'proxy_ip') {
-            res = (a.raw_proxy || '').localeCompare(b.raw_proxy || '');
+            res = (a.raw_proxy || '').localeCompare(b.raw_proxy || '', undefined, { numeric: true });
         } else if (gpmSortField === 'last_checked') {
-            res = (a.last_checked || '').localeCompare(b.last_checked || '');
+            res = (a.last_checked || '').localeCompare(b.last_checked || '', undefined, { numeric: true });
         }
         return gpmSortDirection === 'asc' ? res : -res;
     });
@@ -1019,22 +1036,22 @@ function renderGpmProfilesTable() {
                         onchange="toggleSelectProfile('${escapeHtml(p.gpm_id)}', this.checked)"
                         style="cursor:pointer; width:16px; height:16px; accent-color: var(--accent-cyan, #38bdf8); vertical-align: middle;">
                 </td>
-                <td>
-                    <div class="table-text-truncate" style="max-width: 220px; display:flex; align-items:center; gap:6px;" title="${escapeHtml(p.name)}">
+                <td style="padding: 10px 14px; vertical-align: middle;">
+                    <div style="display:flex; align-items:center; gap:6px; min-width:0; max-width:245px;" title="${escapeHtml(p.name)} (Bấm để xem chi tiết)">
                         ${hasMultiChannels ? `
-                        <button type="button" class="btn-subchannel-toggle ${isExpanded ? 'expanded' : ''}" id="btn-toggle-${escapeHtml(p.gpm_id)}" data-gpm-id="${escapeHtml(p.gpm_id)}" onclick="toggleSubChannels('${escapeHtml(p.gpm_id)}', event)" title="Bấm để ẩn/hiện ${channelsList.length} kênh/trang con">
+                        <button type="button" class="btn-subchannel-toggle ${isExpanded ? 'expanded' : ''}" id="btn-toggle-${escapeHtml(p.gpm_id)}" data-gpm-id="${escapeHtml(p.gpm_id)}" onclick="toggleSubChannels('${escapeHtml(p.gpm_id)}', event)" title="Bấm để ẩn/hiện ${channelsList.length} kênh/trang con" style="margin-right:2px; flex-shrink:0;">
                             <i class="fa-solid fa-chevron-right" id="chevron-${escapeHtml(p.gpm_id)}"></i>
-                        </button>` : `<span style="display:inline-block; width:20px;"></span>`}
+                        </button>` : ''}
                         ${(() => {
                     const b = (p.browser_type || 'gpm').toLowerCase();
-                    if (b === 'adspower') return '<span class="badge" style="background:rgba(249,115,22,0.15); color:#fb923c; font-size:10px;"><i class="fa-solid fa-bolt"></i> AdsPower</span>';
-                    if (b === 'dolphin') return '<span class="badge" style="background:rgba(6,182,212,0.15); color:#22d3ee; font-size:10px;"><i class="fa-solid fa-water"></i> Dolphin</span>';
-                    if (b === 'genlogin') return '<span class="badge" style="background:rgba(34,197,94,0.15); color:#4ade80; font-size:10px;"><i class="fa-solid fa-shield"></i> GEN</span>';
-                    return '<span class="badge" style="background:rgba(59,130,246,0.15); color:#60a5fa; font-size:10px;"><i class="fa-solid fa-cube"></i> GPM</span>';
+                    if (b === 'adspower') return '<span class="badge" style="background:rgba(249,115,22,0.15); color:#fb923c; font-size:10px; flex-shrink:0;"><i class="fa-solid fa-bolt"></i> AdsPower</span>';
+                    if (b === 'dolphin') return '<span class="badge" style="background:rgba(6,182,212,0.15); color:#22d3ee; font-size:10px; flex-shrink:0;"><i class="fa-solid fa-water"></i> Dolphin</span>';
+                    if (b === 'genlogin') return '<span class="badge" style="background:rgba(34,197,94,0.15); color:#4ade80; font-size:10px; flex-shrink:0;"><i class="fa-solid fa-shield"></i> GEN</span>';
+                    return '<span class="badge" style="background:rgba(59,130,246,0.15); color:#60a5fa; font-size:10px; flex-shrink:0;"><i class="fa-solid fa-cube"></i> GPM</span>';
                 })()}
-                        <strong class="profile-name-link has-tooltip tooltip-top" onclick="openProfileDetailModal('${escapeHtml(p.gpm_id)}')" data-tooltip="Bấm để xem chi tiết profile" style="cursor:pointer; color:var(--text-primary); transition:color 0.15s ease;">${escapeHtml(p.name)}</strong>
+                        <span class="profile-name-link has-tooltip tooltip-top" onclick="openProfileDetailModal('${escapeHtml(p.gpm_id)}')" data-tooltip="Bấm xem chi tiết">${escapeHtml(p.name)}</span>
                         ${hasMultiChannels ? `
-                        <span class="badge" style="background:rgba(99,102,241,0.18); color:#a5b4fc; font-size:9.5px; padding:1px 6px; font-weight:600; cursor:pointer;" onclick="toggleSubChannels('${escapeHtml(p.gpm_id)}', event)" title="Có ${channelsList.length} kênh/trang con (Bấm để xem)">
+                        <span class="badge" style="background:rgba(99,102,241,0.18); color:#a5b4fc; font-size:9.5px; padding:1px 6px; font-weight:600; cursor:pointer; flex-shrink:0;" onclick="toggleSubChannels('${escapeHtml(p.gpm_id)}', event)" title="Có ${channelsList.length} kênh/trang con (Bấm để xem)">
                             <i class="fa-solid fa-layer-group"></i> ${channelsList.length}
                         </span>` : ''}
                     </div>
@@ -3429,7 +3446,7 @@ function renderProxyModalRows(proxies) {
         }
 
         const assignedCnt = item.assigned_count || 0;
-        const assignBadge = assignedCnt > 0 
+        const assignBadge = assignedCnt > 0
             ? `<span class="badge" style="background:rgba(56,189,248,0.15); color:#38bdf8; font-weight:700; font-size:11px;">${assignedCnt} nick</span>`
             : `<span class="text-muted" style="font-size:11px; opacity:0.6;">0 nick</span>`;
 
@@ -3822,7 +3839,7 @@ function populateProfileDetailData(p) {
 
     const sessionEl = document.getElementById('detailSessionState');
     if (sessionEl) {
-        if (p.has_cookie) {
+        if (p.has_cookie || p.sec_uid) {
             sessionEl.textContent = 'Đã có Cookie';
             sessionEl.className = 'badge badge-success';
         } else if (cleanUsername) {
@@ -3861,11 +3878,30 @@ function populateProfileDetailData(p) {
         }
     }
 
+    // Video đã đăng qua App
+    const appPostEl = document.getElementById('detailAppUploadedPosts');
+    if (appPostEl) {
+        const appCount = (p.app_uploaded_count !== undefined && p.app_uploaded_count !== null)
+            ? p.app_uploaded_count
+            : (p.recent_tasks ? p.recent_tasks.filter(t => t.status === 'completed').length : 0);
+        appPostEl.textContent = `${Number(appCount || 0).toLocaleString('vi-VN')} video`;
+    }
+
+    // Tổng video thực tế trên kênh TikTok
+    const tiktokPostEl = document.getElementById('detailTiktokTotalPosts');
+    if (tiktokPostEl) {
+        const vids = p.recent_videos || p.profile_videos || [];
+        const tiktokCount = (p.tiktok_video_count !== undefined && p.tiktok_video_count !== null)
+            ? p.tiktok_video_count
+            : ((p.total_posts !== undefined && p.total_posts !== null) ? p.total_posts : vids.length);
+        tiktokPostEl.textContent = `${Number(tiktokCount || 0).toLocaleString('vi-VN')} video`;
+    }
+
+    // Fallback cho detailTotalPosts cũ (nếu còn trong DOM)
     const postEl = document.getElementById('detailTotalPosts');
     if (postEl) {
-        const vids = p.profile_videos || [];
-        const count = p.post_count || vids.length || 0;
-        postEl.textContent = `${count} video`;
+        const count = (p.total_posts !== undefined && p.total_posts !== null) ? p.total_posts : (p.tiktok_video_count || 0);
+        postEl.textContent = `${Number(count || 0).toLocaleString('vi-VN')} video`;
     }
 
     const avgMaxEl = document.getElementById('detailAvgMaxViews');
@@ -3927,7 +3963,10 @@ function populateProfileDetailData(p) {
 
     const medianEl = document.getElementById('detailMedianViews');
     if (medianEl) {
-        medianEl.textContent = `${(p.median_views || 0).toLocaleString('vi-VN')} views`;
+        const med = (p.median_views !== undefined && p.median_views !== null)
+            ? p.median_views
+            : ((p.flop_median_views !== undefined && p.flop_median_views !== null) ? p.flop_median_views : 0);
+        medianEl.textContent = `${Number(med || 0).toLocaleString('vi-VN')} views`;
     }
 
     const createdEl = document.getElementById('detailCreatedAt');
@@ -3950,7 +3989,7 @@ function populateProfileDetailData(p) {
     const vidsSec = document.getElementById('detailRecentVideosSection');
     const vidsTbody = document.getElementById('detailRecentVideosTableBody');
     const vidsBadge = document.getElementById('detailVideosCountBadge');
-    const vids = p.profile_videos || [];
+    const vids = p.recent_videos || p.profile_videos || [];
     if (vidsSec && vidsTbody) {
         if (vids.length > 0) {
             vidsSec.style.display = 'block';
@@ -3962,7 +4001,7 @@ function populateProfileDetailData(p) {
                         <span title="${escapeHtml(v.title || v.desc || 'Video')}">${escapeHtml(v.title || v.desc || 'Video ' + (v.video_id || (i + 1)))}</span>
                     </td>
                     <td style="padding: 8px 10px; text-align: right; font-weight: 700; color: #38bdf8;">
-                        ${(v.view_count || v.views || 0).toLocaleString('vi-VN')}
+                        ${(v.views_count || v.view_count || v.views || 0).toLocaleString('vi-VN')}
                     </td>
                     <td style="padding: 8px 10px; text-align: right; color: var(--text-muted); font-size: 11px;">
                         ${escapeHtml(v.posted_at || v.created_at || '-')}

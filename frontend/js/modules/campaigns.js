@@ -32,6 +32,20 @@ function applyCachedSchedulerState() {
     }
 }
 
+function fetchWithTimeout(url, options = {}, timeoutMs = 6000) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    return fetch(url, { ...options, signal: controller.signal })
+        .then(r => {
+            clearTimeout(timeoutId);
+            return r;
+        })
+        .catch(err => {
+            clearTimeout(timeoutId);
+            throw err;
+        });
+}
+
 let cachedPipelineVideos = [];
 
 async function exportPipelineVideosCsv() {
@@ -64,7 +78,7 @@ async function exportPipelineVideosCsv() {
             v.channel_id || '',
             v.duration ? Math.round(v.duration) : '',
             v.status || '',
-            v.created_at || ''
+            typeof formatVietnamTime === 'function' ? formatVietnamTime(v.created_at) : (v.created_at || '')
         ]);
     });
     const dateStr = new Date().toISOString().split('T')[0];
@@ -238,7 +252,7 @@ async function loadPipelineStatus(isManual = false) {
                             </td>
                             <td>${v.duration ? v.duration + 's' : 'N/A'}</td>
                             <td>${statusHtml}</td>
-                            <td><span style="font-size:12px; color:var(--text-muted);">${escapeHtml(v.created_at || '')}</span></td>
+                            <td><span style="font-size:12px; color:var(--text-muted);">${escapeHtml(typeof formatVietnamTime === 'function' ? formatVietnamTime(v.created_at) : (v.created_at || ''))}</span></td>
                             <td>
                                 <button class="btn btn-sm btn-secondary" onclick="switchTab('tab-video-studio'); selectStudioVideo('${v.yt_video_id || v.id}')" title="Mở Studio xem trước & chỉnh sửa">
                                     <i class="fa-solid fa-wand-magic-sparkles"></i>
@@ -797,6 +811,17 @@ async function loadCampaigns(btnOrManual = false) {
         }
     }
 
+    const grid = document.getElementById('campaignsFlowGrid');
+    if (grid && (!cachedCampaigns || cachedCampaigns.length === 0)) {
+        grid.innerHTML = `
+            <div class="campaign-loading-state" style="grid-column: 1 / -1; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 60px 20px; color: var(--text-muted); text-align: center;">
+                <i class="fa-solid fa-spinner fa-spin text-accent" style="font-size: 32px; margin-bottom: 14px; color: var(--accent-color, #ec4899);"></i>
+                <div style="font-size: 15px; font-weight: 600; color: #fff;">Đang nạp danh sách chiến dịch...</div>
+                <div style="font-size: 12px; color: var(--text-muted); margin-top: 4px;">Đang tải cấu hình kết nối kênh, kịch bản edit và profile...</div>
+            </div>
+        `;
+    }
+
     try {
         const res = await fetch('/api/campaigns');
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -1025,7 +1050,7 @@ async function populateCampaignGroupFilters(mode = 'both') {
         if (ungroupedCount > 0) {
             html += `<option value="ungrouped">Chưa phân nhóm (${ungroupedCount})</option>`;
         }
-        const sortedGroups = Array.from(groupCountMap.keys()).sort((a, b) => a.localeCompare(b, 'vi', { sensitivity: 'base' }));
+        const sortedGroups = Array.from(groupCountMap.keys()).sort((a, b) => a.localeCompare(b, 'vi', { numeric: true, sensitivity: 'base' }));
         sortedGroups.forEach(grp => {
             const count = groupCountMap.get(grp);
             const displayName = grp.length > 22 ? (grp.substring(0, 21) + '…') : grp;
@@ -1342,13 +1367,13 @@ async function openNewCampaignModal() {
     // 1. Concurrently fetch fresh data in parallel using Promise.all (Campaigns, Channels, Profiles, Groups, Settings)
     try {
         const [cRes, chRes, gpmRes, grpRes, defData] = await Promise.all([
-            fetch('/api/campaigns').then(r => r.ok ? r.json() : []).catch(() => cachedCampaigns || []),
-            fetch('/api/youtube/channels').then(r => r.ok ? r.json() : []).catch(() => modalAllSavedChannels || []),
-            fetch('/api/gpm/profiles').then(r => r.ok ? r.json() : []).catch(() => modalAllGpmProfiles || []),
+            fetchWithTimeout('/api/campaigns', {}, 6000).then(r => r.ok ? r.json() : []).catch(() => cachedCampaigns || []),
+            fetchWithTimeout('/api/youtube/channels', {}, 6000).then(r => r.ok ? r.json() : []).catch(() => modalAllSavedChannels || []),
+            fetchWithTimeout('/api/gpm/profiles', {}, 6000).then(r => r.ok ? r.json() : []).catch(() => modalAllGpmProfiles || []),
             (!window.cachedChannelGroups || !window.cachedChannelGroups.length)
-                ? fetch('/api/channel-groups').then(r => r.ok ? r.json() : null).catch(() => null)
+                ? fetchWithTimeout('/api/channel-groups', {}, 6000).then(r => r.ok ? r.json() : null).catch(() => null)
                 : Promise.resolve(null),
-            fetch('/api/settings/defaults').then(r => r.ok ? r.json() : {}).catch(() => ({}))
+            fetchWithTimeout('/api/settings/defaults', {}, 6000).then(r => r.ok ? r.json() : {}).catch(() => ({}))
         ]);
 
         if (Array.isArray(cRes)) cachedCampaigns = cRes;
@@ -1436,8 +1461,8 @@ function renderCampaignChannelsCheckboxes(channels, selectedIds = null) {
         const nameA = (a.display_name || a.title || '').toLowerCase();
         const nameB = (b.display_name || b.title || '').toLowerCase();
         return campaignChannelsSortAsc
-            ? nameA.localeCompare(nameB, 'vi', { sensitivity: 'base' })
-            : nameB.localeCompare(nameA, 'vi', { sensitivity: 'base' });
+            ? nameA.localeCompare(nameB, 'vi', { numeric: true, sensitivity: 'base' })
+            : nameB.localeCompare(nameA, 'vi', { numeric: true, sensitivity: 'base' });
     });
 
     chListEl.innerHTML = sorted.map((ch, idx) => {
@@ -1459,6 +1484,7 @@ function renderCampaignChannelsCheckboxes(channels, selectedIds = null) {
 
     chListEl.scrollTop = 0;
     updateSelectedChannelsCount();
+    if (typeof filterCampaignChannelList === 'function') filterCampaignChannelList();
 }
 
 function renderCampaignGpmCheckboxes(profiles, selectedIds = null) {
@@ -1501,8 +1527,8 @@ function renderCampaignGpmCheckboxes(profiles, selectedIds = null) {
         const nameA = (a.name || '').toLowerCase();
         const nameB = (b.name || '').toLowerCase();
         return campaignGpmSortAsc
-            ? nameA.localeCompare(nameB, 'vi', { sensitivity: 'base' })
-            : nameB.localeCompare(nameA, 'vi', { sensitivity: 'base' });
+            ? nameA.localeCompare(nameB, 'vi', { numeric: true, sensitivity: 'base' })
+            : nameB.localeCompare(nameA, 'vi', { numeric: true, sensitivity: 'base' });
     });
 
     sorted.forEach(p => {
@@ -1756,6 +1782,7 @@ function filterCampaignChannelList(query) {
     const q = (query !== undefined ? query : (document.getElementById('campaignChannelFilterInput')?.value || '')).toLowerCase().trim();
     const groupFilter = document.getElementById('campaignChannelGroupFilter')?.value || 'all';
     const items = document.querySelectorAll('#campaignChannelsList .multi-select-item');
+    let visibleCount = 0;
     items.forEach(item => {
         const text = item.textContent.toLowerCase();
         const groupId = item.getAttribute('data-group-id') || '';
@@ -1764,10 +1791,31 @@ function filterCampaignChannelList(query) {
         if (groupFilter === 'ungrouped') {
             matchGroup = !groupId || groupId === '0' || groupId === 'null';
         } else if (groupFilter !== 'all') {
-            matchGroup = (groupId === groupFilter);
+            matchGroup = (String(groupId) === String(groupFilter));
         }
-        item.style.display = (matchQuery && matchGroup) ? 'flex' : 'none';
+        const show = matchQuery && matchGroup;
+        item.style.display = show ? 'flex' : 'none';
+        if (show) visibleCount++;
     });
+
+    const chListEl = document.getElementById('campaignChannelsList');
+    if (chListEl) {
+        let emptyEl = document.getElementById('newChannelFilterEmptyNotice');
+        if (visibleCount === 0 && items.length > 0) {
+            if (!emptyEl) {
+                emptyEl = document.createElement('div');
+                emptyEl.id = 'newChannelFilterEmptyNotice';
+                emptyEl.className = 'text-muted text-center py-3';
+                emptyEl.style.fontSize = '12px';
+                emptyEl.innerHTML = '<i class="fa-solid fa-circle-info" style="margin-right:6px; color:var(--accent-cyan);"></i> Không có kênh nào trong nhóm này.';
+                chListEl.appendChild(emptyEl);
+            } else {
+                emptyEl.style.display = 'block';
+            }
+        } else if (emptyEl) {
+            emptyEl.style.display = 'none';
+        }
+    }
 }
 
 // Lọc danh sách account nhận video theo các nền tảng mục tiêu đã tick ở trên & ô tìm kiếm
@@ -2241,6 +2289,163 @@ function syncCampaignVariantModeUI(type, mode) {
 }
 window.syncCampaignVariantModeUI = syncCampaignVariantModeUI;
 
+function applyCampaignDataToEditForm(c, defData = {}) {
+    if (!c) return;
+    const setVal = (id, val) => {
+        const el = document.getElementById(id);
+        if (el && val !== undefined && val !== null) el.value = val;
+    };
+    const setCheck = (id, val) => {
+        const el = document.getElementById(id);
+        if (el) el.checked = Boolean(val);
+    };
+
+    setVal('editCampaignId', c.id);
+    setVal('editCampaignNameInput', c.name || '');
+
+    updateCampaignSourceModeUI('edit', 'youtube');
+    setCheck('editCampTargetTikTok', true);
+
+    const editAutoUploadSwitch = document.getElementById('editCampaignAutoUploadSwitch');
+    if (editAutoUploadSwitch) {
+        editAutoUploadSwitch.checked = (c.auto_upload !== 0);
+        toggleCampaignAutoUpload('edit', editAutoUploadSwitch.checked);
+    }
+
+    let defaultDl = (defData && defData.download_dir) || 'data/downloads';
+    let defaultRd = (defData && defData.render_dir) || 'data/rendered';
+    const editDlInput = document.getElementById('editCampaignDownloadDir');
+    const editRdInput = document.getElementById('editCampaignRenderDir');
+    if (editDlInput) {
+        editDlInput.value = (c.download_dir && isAbsolutePath(c.download_dir)) ? c.download_dir : defaultDl;
+    }
+    if (editRdInput) {
+        editRdInput.value = (c.render_dir && isAbsolutePath(c.render_dir)) ? c.render_dir : defaultRd;
+    }
+
+    const aspectSel = document.getElementById('editCampaignAspectRatio');
+    if (aspectSel) {
+        aspectSel.value = c.aspect_ratio || '9:16_blur';
+        if (typeof handleAspectRatioChange === 'function') handleAspectRatioChange('editCampaign', aspectSel.value);
+    }
+    const editSplitType = c.split_source_type || 'local';
+    setCheck('editCampaignSplitSourceLocal', editSplitType !== 'stock');
+    setCheck('editCampaignSplitSourceStock', editSplitType === 'stock');
+    if (typeof handleSplitSourceChange === 'function') handleSplitSourceChange('editCampaign', editSplitType);
+
+    setVal('editCampaignSplitFolder', c.split_folder || 'data/gameplay');
+    setVal('editCampaignSplitKeywords', c.split_keywords || 'minecraft parkour, satisfying asmr, subway surfers, soap cutting');
+    setVal('editCampaignSplitProvider', c.split_provider || 'all');
+    setVal('editCampaignVideoDuration', String(c.video_duration || 65));
+
+    const editIncShorts = document.getElementById('editCampaignIncludeShorts');
+    if (editIncShorts) editIncShorts.checked = (c.include_shorts !== 0);
+    const editIncLong = document.getElementById('editCampaignIncludeLongform');
+    if (editIncLong) editIncLong.checked = (c.include_longform !== 0);
+
+    const minDurInput = document.getElementById('editCampaignMinDurationInput');
+    applyMinDurationState(editIncShorts, editIncLong, minDurInput, c.min_video_duration ?? null);
+
+    setVal('editCampaignMaxDurationInput', (c.max_video_duration != null) ? c.max_video_duration : '');
+    setVal('editCampaignAiModel', c.ai_model || 'default');
+
+    const editVarModeSel = document.getElementById('editCampaignVariantMode');
+    const editHookAngleSel = document.getElementById('editCampaignHookAngle');
+    const isVariantsMode = (c.generate_variants === 1);
+    if (editVarModeSel) {
+        editVarModeSel.value = isVariantsMode ? 'variants' : 'single';
+        syncCampaignVariantModeUI('edit', editVarModeSel.value);
+    }
+    if (editHookAngleSel) {
+        editHookAngleSel.value = c.hook_angle || 'auto';
+    }
+
+    setCheck('editCampaignSubtitleSwitch', c.subtitle_enabled === 1);
+    setCheck('editCampaignDisableSubtitleForShorts', c.disable_subtitle_for_shorts !== 0);
+
+    const editSubWrap = document.getElementById('editCampaignSubtitleSettingsWrap');
+    if (editSubWrap) editSubWrap.style.display = (c.subtitle_enabled === 1) ? '' : 'none';
+
+    setVal('editCampaignSubtitleStyle', c.subtitle_style || 'karaoke_yellow');
+    setVal('editCampaignSubtitlePosition', c.subtitle_position || 'center');
+
+    const editNarrSwitch = document.getElementById('editCampaignNarrationSwitch');
+    if (editNarrSwitch) {
+        editNarrSwitch.checked = (c.narration_enabled !== 0);
+        toggleCampaignNarration('edit', editNarrSwitch.checked);
+    }
+
+    const editNarrLang = document.getElementById('editCampaignNarrationLanguage');
+    if (editNarrLang) editNarrLang.value = c.narration_language || 'original';
+    updateVoiceDropdownOptions('editCampaignVoiceGender', c.narration_language || 'original', c.voice_gender || 'male', false);
+    setVal('editCampaignNarrationStyle', c.narration_style || 'giat_gan');
+    setCheck('editCampaignDisableNarrationForShorts', c.disable_narration_for_shorts !== 0);
+
+    setCheck('editCampaignUseAiImages', c.use_ai_images === 1);
+    if (c.image_style) setVal('editCampaignImageStyle', c.image_style);
+
+    const editVisualSource = document.getElementById('editCampaignVisualSource');
+    if (editVisualSource && c.visual_source) {
+        editVisualSource.value = c.visual_source;
+        const editStockWrap = document.getElementById('editCampaignStockWrap');
+        if (editStockWrap) {
+            editStockWrap.style.display = (c.visual_source === 'stock' || c.visual_source === 'mixed') ? 'block' : 'none';
+        }
+    }
+    if (c.ai_image_model) setVal('editCampaignAiImageModel', c.ai_image_model);
+    if (c.ai_video_model) setVal('editCampaignAiVideoModel', c.ai_video_model);
+    if (c.stock_provider) setVal('editCampaignStockProvider', c.stock_provider);
+
+    setCheck('editCampaignKenBurnsSwitch', c.ken_burns_enabled !== 0);
+    setCheck('editCampaignEndcardSwitch', c.endcard_enabled !== 0);
+    setCheck('editCampaignFlipSwitch', c.flip_horizontal === 1);
+
+    const clipsPerVidInput = document.getElementById('editCampaignClipsPerVideoInput');
+    const clipsVal = c.clips_per_video || 3;
+    if (clipsPerVidInput) clipsPerVidInput.value = clipsVal;
+    handleCampaignClipsInputChange('edit', clipsVal);
+    if (clipsVal > 1) {
+        setCheck('editCampaignAddPartLabelSwitch', c.add_part_label !== 0);
+    }
+
+    setCheck('editCampaignSpeedSwitch', (c.speed_factor && c.speed_factor > 1.0));
+    setCheck('editCampaignShortsKeepOriginal', c.shorts_keep_original !== 0);
+
+    setVal('editCampaignDistributionMode', c.distribution_mode || 'round_robin');
+    setVal('editCampaignDailyLimitInput', c.daily_limit || 3);
+    setVal('editCampaignFrequencySelect', c.post_frequency || 'daily');
+    onEditCampaignFrequencyChange(c.post_frequency || 'daily');
+    setVal('editCampaignCustomIntervalInput', c.post_interval_days || 2);
+
+    const dows = (c.post_days_of_week || 'mon,tue,wed,thu,fri,sat,sun').split(',').map(s => s.trim().toLowerCase());
+    document.querySelectorAll('.edit-campaign-dow-check').forEach(chk => {
+        chk.checked = dows.includes(chk.value.toLowerCase());
+    });
+
+    setVal('editCampaignScheduleInput', c.post_schedule || '11:30, 18:00, 20:30');
+    setVal('editCampaignRandomDelaySelect', String(c.random_delay_minutes !== undefined ? c.random_delay_minutes : 10));
+    setVal('editCampaignMinPostIntervalSelect', c.min_post_interval_minutes ? String(c.min_post_interval_minutes) : '');
+
+    setCheck('editCampaignWarmupSwitch', c.warmup_mode === 1);
+    const editWarmupOnly = document.getElementById('editCampaignWarmupOnlySwitch');
+    if (editWarmupOnly) {
+        editWarmupOnly.checked = (c.warmup_only === 1);
+        toggleCampaignWarmupOnly('edit', c.warmup_only === 1);
+    }
+    setVal('editCampaignWarmupDurationSelect', String(c.warmup_duration_mins || 10));
+
+    const autoEngSwitch = document.getElementById('editCampaignAutoEngagementSwitch');
+    const isEngOn = c.auto_engagement_enabled === 1;
+    if (autoEngSwitch) autoEngSwitch.checked = isEngOn;
+    toggleCampaignAutoEngagement('edit', isEngOn);
+    toggleCampaignEngagementOptions('edit', isEngOn);
+
+    setCheck('editCampaignAutoPinCommentSwitch', c.auto_pin_comment !== 0);
+    setVal('editCampaignPinCommentDelaySelect', String(c.pin_comment_delay_mins || 3));
+    setCheck('editCampaignAutoReplyCommentsSwitch', c.auto_reply_comments !== 0);
+    setVal('editCampaignReplyCommentsDelaySelect', String(c.reply_comments_delay_mins || 20));
+}
+
 async function openEditCampaignModal(id) {
     if (window.LicenseManager && !window.LicenseManager.requireLicense('Chỉnh Sửa Chiến Dịch')) {
         return;
@@ -2251,62 +2456,85 @@ async function openEditCampaignModal(id) {
 
     modal.classList.add('show');
     modal.classList.add('active');
+
+    // Reset sort states & buttons
+    editCampaignChannelsSortAsc = true;
+    editCampaignGpmSortAsc = true;
+    updateCampaignSortBtnUI('btnEditSortCampaignChannels', 'editSortCampaignChannelsIcon', 'editSortCampaignChannelsText', true);
+    updateCampaignSortBtnUI('btnEditSortCampaignGpm', 'editSortCampaignGpmIcon', 'editSortCampaignGpmText', true);
+
+    // Reset channel & gpm search filters & group dropdowns
+    const editChSearch = document.getElementById('editCampaignChannelFilterInput');
+    if (editChSearch) editChSearch.value = '';
+    const editChGrpSel = document.getElementById('editCampaignChannelGroupFilter');
+    if (editChGrpSel) editChGrpSel.value = 'all';
+    const editGpmSearch = document.getElementById('editCampaignGpmFilterInput');
+    if (editGpmSearch) editGpmSearch.value = '';
+    const editGpmGrpSel = document.getElementById('editCampaignGpmGroupFilter');
+    if (editGpmGrpSel) editGpmGrpSel.value = 'all';
+
+    // 0. Optimistic Instant Render from Memory Cache (Zero wait time)
+    const cachedC = (cachedCampaigns || []).find(camp => Number(camp.id) === Number(id));
+    if (cachedC) {
+        editCampaignOriginalData = cachedC;
+        applyCampaignDataToEditForm(cachedC);
+    }
+
+    const existingSavedChannels = (modalAllSavedChannels && modalAllSavedChannels.length) ? modalAllSavedChannels : (window.cachedSavedChannels || []);
+    const existingGpmProfiles = (modalAllGpmProfiles && modalAllGpmProfiles.length) ? modalAllGpmProfiles : (window.cachedProfiles || []);
+    const { usedChannelIds: initUsedCh, usedProfileIds: initUsedProf } = getUsedCampaignResources(id);
+
+    const initChToSelect = cachedC ? (cachedC.channel_ids_list || []) : [];
+    const initGpmToSelect = cachedC ? (cachedC.gpm_profile_ids_list || []) : [];
+
     const chListEl = document.getElementById('editCampaignChannelsList');
     const gpmListEl = document.getElementById('editCampaignGpmList');
-    if (chListEl) chListEl.innerHTML = '<div class="text-muted text-center py-2"><i class="fa-solid fa-spinner fa-spin"></i> Đang nạp danh sách kênh...</div>';
-    if (gpmListEl) gpmListEl.innerHTML = '<div class="text-muted text-center py-2"><i class="fa-solid fa-spinner fa-spin"></i> Đang nạp profile GPMLogin...</div>';
+
+    if (existingSavedChannels.length) {
+        modalAllSavedChannels = existingSavedChannels;
+        editModalAvailableSavedChannels = existingSavedChannels.filter(ch => !initUsedCh.has(String(ch.channel_id).trim()) || initChToSelect.includes(String(ch.channel_id).trim()));
+        renderEditCampaignChannelsCheckboxes(editModalAvailableSavedChannels, initChToSelect);
+    } else {
+        if (chListEl) chListEl.innerHTML = '<div class="text-muted text-center py-2"><i class="fa-solid fa-spinner fa-spin"></i> Đang nạp danh sách kênh...</div>';
+    }
+
+    if (existingGpmProfiles.length) {
+        modalAllGpmProfiles = existingGpmProfiles;
+        editModalAvailableGpmProfiles = existingGpmProfiles.filter(p => (!initUsedProf.has(String(p.id).trim()) && (!p.gpm_id || !initUsedProf.has(String(p.gpm_id).trim()))) || initGpmToSelect.includes(String(p.id)));
+        renderEditCampaignGpmCheckboxes(editModalAvailableGpmProfiles, initGpmToSelect);
+    } else {
+        if (gpmListEl) gpmListEl.innerHTML = '<div class="text-muted text-center py-2"><i class="fa-solid fa-spinner fa-spin"></i> Đang nạp profile GPMLogin...</div>';
+    }
+
+    if (window.cachedChannelGroups && window.cachedChannelGroups.length) {
+        populateCampaignGroupFilters('edit');
+    }
 
     try {
-        // Fetch campaign details
-        const res = await fetch(`/api/campaigns/${id}`);
-        const c = await res.json();
-        editCampaignOriginalData = c;
-
-        document.getElementById('editCampaignId').value = c.id;
-        document.getElementById('editCampaignNameInput').value = c.name || '';
-
-        // Reset sort states & buttons
-        editCampaignChannelsSortAsc = true;
-        editCampaignGpmSortAsc = true;
-        updateCampaignSortBtnUI('btnEditSortCampaignChannels', 'editSortCampaignChannelsIcon', 'editSortCampaignChannelsText', true);
-        updateCampaignSortBtnUI('btnEditSortCampaignGpm', 'editSortCampaignGpmIcon', 'editSortCampaignGpmText', true);
-
-        // Reset channel & gpm search filters & group dropdowns
-        const editChSearch = document.getElementById('editCampaignChannelFilterInput');
-        if (editChSearch) editChSearch.value = '';
-        const editChGrpSel = document.getElementById('editCampaignChannelGroupFilter');
-        if (editChGrpSel) editChGrpSel.value = 'all';
-        const editGpmSearch = document.getElementById('editCampaignGpmFilterInput');
-        if (editGpmSearch) editGpmSearch.value = '';
-        const editGpmGrpSel = document.getElementById('editCampaignGpmGroupFilter');
-        if (editGpmGrpSel) editGpmGrpSel.value = 'all';
-
-        // Restore Source Mode & Local Folder
-        updateCampaignSourceModeUI('edit', 'youtube');
-        const tCheck = document.getElementById('editCampTargetTikTok');
-        if (tCheck) tCheck.checked = true;
-        const editAutoUploadSwitch = document.getElementById('editCampaignAutoUploadSwitch');
-        if (editAutoUploadSwitch) {
-            editAutoUploadSwitch.checked = (c.auto_upload !== 0);
-            toggleCampaignAutoUpload('edit', editAutoUploadSwitch.checked);
-        }
-
-        // Concurrently fetch fresh campaign, channels, profiles and groups in parallel
-        const [cRes, chRes, gpmRes, grpRes, defData] = await Promise.all([
-            fetch('/api/campaigns').then(r => r.ok ? r.json() : []).catch(() => cachedCampaigns || []),
+        // Concurrently fetch fresh campaign, channels, profiles and groups in parallel with strict timeout
+        const [cDetail, cRes, chRes, gpmRes, grpRes, defData] = await Promise.all([
+            fetchWithTimeout(`/api/campaigns/${id}`, {}, 6000).then(r => r.ok ? r.json() : null).catch(() => null),
+            fetchWithTimeout('/api/campaigns', {}, 6000).then(r => r.ok ? r.json() : []).catch(() => cachedCampaigns || []),
             (!modalAllSavedChannels || !modalAllSavedChannels.length)
-                ? fetch('/api/youtube/channels').then(r => r.ok ? r.json() : []).catch(() => [])
+                ? fetchWithTimeout('/api/youtube/channels', {}, 6000).then(r => r.ok ? r.json() : []).catch(() => [])
                 : Promise.resolve(modalAllSavedChannels),
             (!modalAllGpmProfiles || !modalAllGpmProfiles.length)
-                ? fetch('/api/gpm/profiles').then(r => r.ok ? r.json() : []).catch(() => [])
+                ? fetchWithTimeout('/api/gpm/profiles', {}, 6000).then(r => r.ok ? r.json() : []).catch(() => [])
                 : Promise.resolve(modalAllGpmProfiles),
             (!window.cachedChannelGroups || !window.cachedChannelGroups.length)
-                ? fetch('/api/channel-groups').then(r => r.ok ? r.json() : null).catch(() => null)
+                ? fetchWithTimeout('/api/channel-groups', {}, 6000).then(r => r.ok ? r.json() : null).catch(() => null)
                 : Promise.resolve(null),
-            fetch('/api/settings/defaults').then(r => r.ok ? r.json() : {}).catch(() => ({}))
+            fetchWithTimeout('/api/settings/defaults', {}, 6000).then(r => r.ok ? r.json() : {}).catch(() => ({}))
         ]);
 
-        if (Array.isArray(cRes)) cachedCampaigns = cRes;
+        const c = cDetail || cachedC;
+        if (!c) {
+            throw new Error('Không thể tải chi tiết chiến dịch #' + id);
+        }
+        editCampaignOriginalData = c;
+        applyCampaignDataToEditForm(c, defData);
+
+        if (Array.isArray(cRes) && cRes.length) cachedCampaigns = cRes;
         if (Array.isArray(chRes) && chRes.length) {
             modalAllSavedChannels = chRes;
             window.cachedSavedChannels = chRes;
@@ -2333,218 +2561,15 @@ async function openEditCampaignModal(id) {
         renderEditCampaignGpmCheckboxes(editModalAvailableGpmProfiles, editGpmToSelect);
 
         await populateCampaignGroupFilters('edit');
-
-        // Directories
-        let defaultDl = 'data/downloads';
-        let defaultRd = 'data/rendered';
-        if (defData) {
-            if (defData.download_dir) defaultDl = defData.download_dir;
-            if (defData.render_dir) defaultRd = defData.render_dir;
-        }
-
-        const editDlInput = document.getElementById('editCampaignDownloadDir');
-        const editRdInput = document.getElementById('editCampaignRenderDir');
-        if (editDlInput) {
-            editDlInput.value = (c.download_dir && isAbsolutePath(c.download_dir)) ? c.download_dir : defaultDl;
-        }
-        if (editRdInput) {
-            editRdInput.value = (c.render_dir && isAbsolutePath(c.render_dir)) ? c.render_dir : defaultRd;
-        }
-
-        // Edit Recipe
-        const aspectSel = document.getElementById('editCampaignAspectRatio');
-        if (aspectSel) {
-            aspectSel.value = c.aspect_ratio || '9:16_blur';
-            if (typeof handleAspectRatioChange === 'function') handleAspectRatioChange('editCampaign', aspectSel.value);
-        }
-        const editSplitType = c.split_source_type || 'local';
-        const editLocRadio = document.getElementById('editCampaignSplitSourceLocal');
-        const editStRadio = document.getElementById('editCampaignSplitSourceStock');
-        if (editSplitType === 'stock') {
-            if (editStRadio) editStRadio.checked = true;
-        } else {
-            if (editLocRadio) editLocRadio.checked = true;
-        }
-        if (typeof handleSplitSourceChange === 'function') handleSplitSourceChange('editCampaign', editSplitType);
-        const editSplitFld = document.getElementById('editCampaignSplitFolder');
-        if (editSplitFld) editSplitFld.value = c.split_folder || 'data/gameplay';
-        const editSplitKw = document.getElementById('editCampaignSplitKeywords');
-        if (editSplitKw) editSplitKw.value = c.split_keywords || 'minecraft parkour, satisfying asmr, subway surfers, soap cutting';
-        const editSplitProv = document.getElementById('editCampaignSplitProvider');
-        if (editSplitProv) editSplitProv.value = c.split_provider || 'all';
-
-        const durSel = document.getElementById('editCampaignVideoDuration');
-        if (durSel) durSel.value = String(c.video_duration || 65);
-
-        const editIncShorts = document.getElementById('editCampaignIncludeShorts');
-        if (editIncShorts) editIncShorts.checked = (c.include_shorts !== 0);
-
-        const editIncLong = document.getElementById('editCampaignIncludeLongform');
-        if (editIncLong) editIncLong.checked = (c.include_longform !== 0);
-
-        const minDurInput = document.getElementById('editCampaignMinDurationInput');
-        applyMinDurationState(editIncShorts, editIncLong, minDurInput, c.min_video_duration ?? null);
-
-        const maxDurInput = document.getElementById('editCampaignMaxDurationInput');
-        if (maxDurInput) maxDurInput.value = (c.max_video_duration != null) ? c.max_video_duration : '';
-
-        const aiModelSel = document.getElementById('editCampaignAiModel');
-        if (aiModelSel) aiModelSel.value = c.ai_model || 'default';
-
-        // Load Hook Angle & Variants Mode for Edit Campaign
-        const editVarModeSel = document.getElementById('editCampaignVariantMode');
-        const editHookAngleSel = document.getElementById('editCampaignHookAngle');
-        const isVariantsMode = (c.generate_variants === 1);
-        if (editVarModeSel) {
-            editVarModeSel.value = isVariantsMode ? 'variants' : 'single';
-            syncCampaignVariantModeUI('edit', editVarModeSel.value);
-        }
-        if (editHookAngleSel) {
-            editHookAngleSel.value = c.hook_angle || 'auto';
-        }
-
-        const subSwitch = document.getElementById('editCampaignSubtitleSwitch');
-        if (subSwitch) subSwitch.checked = c.subtitle_enabled === 1;
-
-        const editCampNoSubShorts = document.getElementById('editCampaignDisableSubtitleForShorts');
-        if (editCampNoSubShorts) editCampNoSubShorts.checked = (c.disable_subtitle_for_shorts !== 0);
-
-        // Show/hide subtitle settings based on subtitle_enabled
-        const editSubWrap = document.getElementById('editCampaignSubtitleSettingsWrap');
-        if (editSubWrap) editSubWrap.style.display = (c.subtitle_enabled === 1) ? '' : 'none';
-
-        const subStyle = document.getElementById('editCampaignSubtitleStyle');
-        if (subStyle) subStyle.value = c.subtitle_style || 'karaoke_yellow';
-
-        const subPos = document.getElementById('editCampaignSubtitlePosition');
-        if (subPos) subPos.value = c.subtitle_position || 'center';
-
-        // Load cài đặt Lồng tiếng AI & ElevenLabs cho Edit Campaign
-        const editNarrSwitch = document.getElementById('editCampaignNarrationSwitch');
-        const editNarrWrap = document.getElementById('editCampaignNarrationWrap');
-        const editNarrLang = document.getElementById('editCampaignNarrationLanguage');
-        const editNarrGender = document.getElementById('editCampaignVoiceGender');
-        const editNarrStyle = document.getElementById('editCampaignNarrationStyle');
-        if (editNarrSwitch) {
-            editNarrSwitch.checked = (c.narration_enabled !== 0);
-            toggleCampaignNarration('edit', editNarrSwitch.checked);
-        }
-
-        if (editNarrLang) editNarrLang.value = c.narration_language || 'original';
-        updateVoiceDropdownOptions('editCampaignVoiceGender', c.narration_language || 'original', c.voice_gender || 'male', false);
-        if (editNarrStyle) editNarrStyle.value = c.narration_style || 'giat_gan';
-        const editNoNarrShorts = document.getElementById('editCampaignDisableNarrationForShorts');
-        if (editNoNarrShorts) editNoNarrShorts.checked = (c.disable_narration_for_shorts !== 0);
-
-        const editMpImgSwitch = document.getElementById('editCampaignUseAiImages');
-        const editMpImgWrap = document.getElementById('editCampaignImageStyleWrap');
-        const editMpImgStyle = document.getElementById('editCampaignImageStyle');
-        if (editMpImgSwitch) {
-            editMpImgSwitch.checked = (c.use_ai_images === 1);
-        }
-        if (editMpImgStyle && c.image_style) editMpImgStyle.value = c.image_style;
-        const editVisualSource = document.getElementById('editCampaignVisualSource');
-        if (editVisualSource && c.visual_source) {
-            editVisualSource.value = c.visual_source;
-            const editStockWrap = document.getElementById('editCampaignStockWrap');
-            if (editStockWrap) {
-                editStockWrap.style.display = (c.visual_source === 'stock' || c.visual_source === 'mixed') ? 'block' : 'none';
-            }
-        }
-        const editAiModel = document.getElementById('editCampaignAiImageModel');
-        if (editAiModel && c.ai_image_model) editAiModel.value = c.ai_image_model;
-        const editAiVideoModel = document.getElementById('editCampaignAiVideoModel');
-        if (editAiVideoModel && c.ai_video_model) editAiVideoModel.value = c.ai_video_model;
-        const editStockProvider = document.getElementById('editCampaignStockProvider');
-        if (editStockProvider && c.stock_provider) editStockProvider.value = c.stock_provider;
-
-
-        const editKbSwitch = document.getElementById('editCampaignKenBurnsSwitch');
-        if (editKbSwitch) editKbSwitch.checked = (c.ken_burns_enabled !== 0);
-        const editEcSwitch = document.getElementById('editCampaignEndcardSwitch');
-        if (editEcSwitch) editEcSwitch.checked = (c.endcard_enabled !== 0);
-
-        const flipSwitch = document.getElementById('editCampaignFlipSwitch');
-        if (flipSwitch) flipSwitch.checked = c.flip_horizontal === 1;
-
-        const clipsPerVidInput = document.getElementById('editCampaignClipsPerVideoInput');
-        const clipsVal = c.clips_per_video || 3;
-        if (clipsPerVidInput) clipsPerVidInput.value = clipsVal;
-        handleCampaignClipsInputChange('edit', clipsVal);
-        if (clipsVal > 1) {
-            const partSwitch = document.getElementById('editCampaignAddPartLabelSwitch');
-            if (partSwitch) partSwitch.checked = c.add_part_label !== 0;
-        }
-
-        const speedSwitch = document.getElementById('editCampaignSpeedSwitch');
-        if (speedSwitch) speedSwitch.checked = (c.speed_factor && c.speed_factor > 1.0);
-
-        const editShortsKeep = document.getElementById('editCampaignShortsKeepOriginal');
-        if (editShortsKeep) editShortsKeep.checked = (c.shorts_keep_original !== 0);
-
-        // Multi-Account & Schedule
-        const distMode = document.getElementById('editCampaignDistributionMode');
-        if (distMode) distMode.value = c.distribution_mode || 'round_robin';
-
-        const dailyLim = document.getElementById('editCampaignDailyLimitInput');
-        if (dailyLim) dailyLim.value = c.daily_limit || 3;
-
-        const freqSel = document.getElementById('editCampaignFrequencySelect');
-        if (freqSel) freqSel.value = c.post_frequency || 'daily';
-        onEditCampaignFrequencyChange(c.post_frequency || 'daily');
-
-        const customInt = document.getElementById('editCampaignCustomIntervalInput');
-        if (customInt) customInt.value = c.post_interval_days || 2;
-
-        // Check days of week
-        const dows = (c.post_days_of_week || 'mon,tue,wed,thu,fri,sat,sun').split(',').map(s => s.trim().toLowerCase());
-        document.querySelectorAll('.edit-campaign-dow-check').forEach(chk => {
-            chk.checked = dows.includes(chk.value.toLowerCase());
-        });
-
-        const schedInput = document.getElementById('editCampaignScheduleInput');
-        if (schedInput) schedInput.value = c.post_schedule || '11:30, 18:00, 20:30';
-
-        const randDelay = document.getElementById('editCampaignRandomDelaySelect');
-        if (randDelay) randDelay.value = String(c.random_delay_minutes !== undefined ? c.random_delay_minutes : 10);
-
-        const editMinInterval = document.getElementById('editCampaignMinPostIntervalSelect');
-        if (editMinInterval) editMinInterval.value = c.min_post_interval_minutes ? String(c.min_post_interval_minutes) : '';
-
-        const warmup = document.getElementById('editCampaignWarmupSwitch');
-        if (warmup) warmup.checked = c.warmup_mode === 1;
-
-        const editWarmupOnly = document.getElementById('editCampaignWarmupOnlySwitch');
-        if (editWarmupOnly) {
-            editWarmupOnly.checked = (c.warmup_only === 1);
-            toggleCampaignWarmupOnly('edit', c.warmup_only === 1);
-        }
-        const editWarmupDur = document.getElementById('editCampaignWarmupDurationSelect');
-        if (editWarmupDur) editWarmupDur.value = String(c.warmup_duration_mins || 10);
-
-
-        // Golden 30-Minute Engagement restore
-        const autoEngSwitch = document.getElementById('editCampaignAutoEngagementSwitch');
-        const isEngOn = c.auto_engagement_enabled === 1;
-        if (autoEngSwitch) autoEngSwitch.checked = isEngOn;
-        toggleCampaignAutoEngagement('edit', isEngOn);
-        toggleCampaignEngagementOptions('edit', isEngOn);
-
-        const autoPinSwitch = document.getElementById('editCampaignAutoPinCommentSwitch');
-        if (autoPinSwitch) autoPinSwitch.checked = (c.auto_pin_comment !== 0);
-
-        const pinDelaySel = document.getElementById('editCampaignPinCommentDelaySelect');
-        if (pinDelaySel) pinDelaySel.value = String(c.pin_comment_delay_mins || 3);
-
-        const autoRepSwitch = document.getElementById('editCampaignAutoReplyCommentsSwitch');
-        if (autoRepSwitch) autoRepSwitch.checked = (c.auto_reply_comments !== 0);
-
-        const repDelaySel = document.getElementById('editCampaignReplyCommentsDelaySelect');
-        if (repDelaySel) repDelaySel.value = String(c.reply_comments_delay_mins || 20);
-
     } catch (err) {
-        showToast('Lỗi nạp thông tin chiến dịch: ' + err.message, true);
-        closeEditCampaignModal();
+        console.warn('Lỗi nạp thông tin chiến dịch:', err);
+        // Fallback: If network failed but we had no cache, make sure the spinner is cleared!
+        if (chListEl && chListEl.innerHTML.includes('fa-spinner')) {
+            chListEl.innerHTML = '<div class="text-muted text-center py-3" style="font-size:12px;">Chưa nạp được danh sách kênh. Hãy thử lại.</div>';
+        }
+        if (gpmListEl && gpmListEl.innerHTML.includes('fa-spinner')) {
+            gpmListEl.innerHTML = '<div class="text-muted text-center py-3" style="font-size:12px;">Chưa nạp được profile. Hãy thử lại.</div>';
+        }
     }
 }
 
@@ -2582,8 +2607,8 @@ function renderEditCampaignChannelsCheckboxes(channels, selectedIds = []) {
         const nameA = (a.display_name || a.title || '').toLowerCase();
         const nameB = (b.display_name || b.title || '').toLowerCase();
         return editCampaignChannelsSortAsc
-            ? nameA.localeCompare(nameB, 'vi', { sensitivity: 'base' })
-            : nameB.localeCompare(nameA, 'vi', { sensitivity: 'base' });
+            ? nameA.localeCompare(nameB, 'vi', { numeric: true, sensitivity: 'base' })
+            : nameB.localeCompare(nameA, 'vi', { numeric: true, sensitivity: 'base' });
     });
 
     chListEl.innerHTML = sorted.map(ch => {
@@ -2605,6 +2630,7 @@ function renderEditCampaignChannelsCheckboxes(channels, selectedIds = []) {
     chListEl.scrollTop = 0;
 
     updateEditSelectedChannelsCount();
+    if (typeof filterEditCampaignChannelList === 'function') filterEditCampaignChannelList();
 }
 
 function renderEditCampaignGpmCheckboxes(profiles, selectedIds = []) {
@@ -2631,8 +2657,8 @@ function renderEditCampaignGpmCheckboxes(profiles, selectedIds = []) {
         const nameA = (a.name || '').toLowerCase();
         const nameB = (b.name || '').toLowerCase();
         return editCampaignGpmSortAsc
-            ? nameA.localeCompare(nameB, 'vi', { sensitivity: 'base' })
-            : nameB.localeCompare(nameA, 'vi', { sensitivity: 'base' });
+            ? nameA.localeCompare(nameB, 'vi', { numeric: true, sensitivity: 'base' })
+            : nameB.localeCompare(nameA, 'vi', { numeric: true, sensitivity: 'base' });
     });
 
     sorted.forEach(p => {
@@ -2801,6 +2827,7 @@ function filterEditCampaignChannelList(query) {
     const q = (query !== undefined ? query : (document.getElementById('editCampaignChannelFilterInput')?.value || '')).toLowerCase().trim();
     const groupFilter = document.getElementById('editCampaignChannelGroupFilter')?.value || 'all';
     const items = document.querySelectorAll('#editCampaignChannelsList .multi-select-item');
+    let visibleCount = 0;
     items.forEach(item => {
         const text = item.textContent.toLowerCase();
         const groupId = item.getAttribute('data-group-id') || '';
@@ -2809,10 +2836,31 @@ function filterEditCampaignChannelList(query) {
         if (groupFilter === 'ungrouped') {
             matchGroup = !groupId || groupId === '0' || groupId === 'null';
         } else if (groupFilter !== 'all') {
-            matchGroup = (groupId === groupFilter);
+            matchGroup = (String(groupId) === String(groupFilter));
         }
-        item.style.display = (matchQuery && matchGroup) ? 'flex' : 'none';
+        const show = matchQuery && matchGroup;
+        item.style.display = show ? 'flex' : 'none';
+        if (show) visibleCount++;
     });
+
+    const chListEl = document.getElementById('editCampaignChannelsList');
+    if (chListEl) {
+        let emptyEl = document.getElementById('editChannelFilterEmptyNotice');
+        if (visibleCount === 0 && items.length > 0) {
+            if (!emptyEl) {
+                emptyEl = document.createElement('div');
+                emptyEl.id = 'editChannelFilterEmptyNotice';
+                emptyEl.className = 'text-muted text-center py-3';
+                emptyEl.style.fontSize = '12px';
+                emptyEl.innerHTML = '<i class="fa-solid fa-circle-info" style="margin-right:6px; color:var(--accent-cyan);"></i> Không có kênh nào trong nhóm này.';
+                chListEl.appendChild(emptyEl);
+            } else {
+                emptyEl.style.display = 'block';
+            }
+        } else if (emptyEl) {
+            emptyEl.style.display = 'none';
+        }
+    }
 }
 
 function filterEditCampaignGpmList(query) {
@@ -3133,14 +3181,14 @@ function populateCampaignVideoFilterOptions(videos) {
     });
 
     let chOpts = '<option value="all">📺 Tất cả kênh nguồn</option>';
-    Object.keys(channelsMap).sort().forEach(ch => {
+    Object.keys(channelsMap).sort((a, b) => a.localeCompare(b, 'vi', { numeric: true, sensitivity: 'base' })).forEach(ch => {
         chOpts += `<option value="${escapeHtml(ch)}">📺 ${escapeHtml(ch)} (${channelsMap[ch]})</option>`;
     });
     chSel.innerHTML = chOpts;
     if (curCh && chSel.querySelector(`option[value="${curCh}"]`)) chSel.value = curCh;
 
     let accOpts = '<option value="all">👤 Tất cả nick TikTok</option>';
-    Object.keys(accountsMap).sort().forEach(acc => {
+    Object.keys(accountsMap).sort((a, b) => a.localeCompare(b, 'vi', { numeric: true, sensitivity: 'base' })).forEach(acc => {
         accOpts += `<option value="${escapeHtml(acc)}">👤 ${escapeHtml(acc)} (${accountsMap[acc]})</option>`;
     });
     accSel.innerHTML = accOpts;
@@ -3223,7 +3271,7 @@ function renderCampaignVideosList() {
                     <div style="display:flex; align-items:center; gap:8px; font-size:11.5px; color:var(--text-muted); margin-bottom:3px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">
                         <span style="color:#ff0000; flex-shrink:0;"><i class="fa-brands fa-youtube"></i></span>
                         <strong style="color:var(--accent-blue); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(v.channel_name || 'YouTube')}</strong>
-                        <span style="flex-shrink:0;">• ${escapeHtml(v.created_at ? v.created_at.substring(0, 16) : '')}</span>
+                        <span style="flex-shrink:0;">• ${escapeHtml(typeof formatVietnamTime === 'function' ? formatVietnamTime(v.created_at, false) : (v.created_at ? v.created_at.substring(0, 16) : ''))}</span>
                         ${v.duration ? `<span class="badge" style="font-size:10px; background:rgba(255,255,255,0.06); flex-shrink:0;">${v.duration}s</span>` : ''}
                     </div>
                     <h5 class="camp-video-title" style="margin:0; font-size:13px; font-weight:600; line-height:1.4; max-width:320px; width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; display:block;" title="${escapeHtml(v.title || 'Video #' + v.id)}">${escapeHtml(v.title || 'Video #' + v.id)}</h5>
@@ -3348,7 +3396,7 @@ async function refreshCurrentCampaignLogs() {
                     return `
                         <div class="camp-log-row">
                             <span class="camp-log-time">
-                                ${escapeHtml(l.created_at || '')}
+                                ${escapeHtml(typeof formatVietnamTime === 'function' ? formatVietnamTime(l.created_at) : (l.created_at || ''))}
                             </span>
                             <div style="flex-shrink:0;">${actBadge}</div>
                             <div class="camp-log-msg">

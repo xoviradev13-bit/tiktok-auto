@@ -15,27 +15,7 @@ CRITICAL_MODULES = [
     "license_client.py",
     "diagnostics.py",
     "browser_adapters.py",
-    "account_health.py",
-    "session_reader.py",
-    "multi_uploader.py",
-    "local_ingestion.py",
-    "proton_vpn_controller.py",
-    "channel_evaluator.py",
-    "tray_manager.py",
-    "account_warmup.py",
-    "yt_downloader.py",
-    "multi_downloader.py",
-    "api_v2_routes.py",
-    "gpm_client.py",
-    "distributor.py",
-    "metrics_tracker.py",
-    "notifier.py",
-    "wireproxy_manager.py",
-    "tiktok_uploader.py",
-    "tiktok_tracker.py",
-    "engagement_bot.py",
-    "ai_video_engine.py",
-    "proxy_pool.py"
+    "account_health.py"
 ]
 
 def obfuscate_all_core_modules():

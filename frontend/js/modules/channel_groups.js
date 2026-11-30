@@ -89,6 +89,18 @@ async function loadChannelGroups(btn) {
         btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Đang tải...';
     }
 
+    const grid = document.getElementById('channelGroupsGrid');
+    if (grid && (!cachedChannelGroups || cachedChannelGroups.length === 0)) {
+        grid.style.display = 'grid';
+        grid.innerHTML = `
+            <div style="grid-column: 1 / -1; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 50px 20px; color: var(--text-muted); text-align: center;">
+                <i class="fa-solid fa-spinner fa-spin" style="font-size: 28px; margin-bottom: 12px; color: #818cf8;"></i>
+                <div style="font-size: 14px; font-weight: 600; color: #fff;">Đang nạp danh sách nhóm kênh...</div>
+                <div style="font-size: 12px; color: var(--text-muted); margin-top: 4px;">Đang tải danh sách phân nhóm và các kênh thành viên...</div>
+            </div>
+        `;
+    }
+
     try {
         const res = await fetch('/api/channel-groups');
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -214,9 +226,9 @@ function getFilteredChannelGroups() {
     // Sort
     list.sort((a, b) => {
         if (groupSortField === 'name_asc') {
-            return (a.name || '').localeCompare(b.name || '', 'vi');
+            return (a.name || '').localeCompare(b.name || '', 'vi', { numeric: true, sensitivity: 'base' });
         } else if (groupSortField === 'name_desc') {
-            return (b.name || '').localeCompare(a.name || '', 'vi');
+            return (b.name || '').localeCompare(a.name || '', 'vi', { numeric: true, sensitivity: 'base' });
         } else if (groupSortField === 'channel_count_desc') {
             return (b.channel_count || 0) - (a.channel_count || 0);
         } else if (groupSortField === 'subs_desc') {
@@ -577,8 +589,39 @@ async function openGroupDetailModal(groupId) {
     const modal = document.getElementById('modalChannelGroupDetail');
     if (!modal) return;
 
+    // Optimistically open modal instantly (0ms latency feedback)
+    modal.style.display = 'flex';
+
+    // Populate from cached group if available
+    const cachedG = (cachedChannelGroups || []).find(g => Number(g.id) === Number(groupId));
+    if (cachedG) {
+        document.getElementById('groupDetailTitle').textContent = cachedG.name || 'Chi Tiết Nhóm';
+        document.getElementById('groupDetailCountBadge').textContent = `${cachedG.channel_count || 0} Kênh`;
+        document.getElementById('groupDetailDesc').textContent = cachedG.description || 'Chưa có mô tả';
+        const color = cachedG.color || '#6366f1';
+        const icon = cachedG.icon || 'fa-layer-group';
+        const avatarWrap = document.getElementById('groupDetailAvatarWrap');
+        if (avatarWrap) {
+            avatarWrap.style.background = `linear-gradient(135deg, ${color}, #1e1b4b)`;
+            avatarWrap.style.boxShadow = `0 4px 14px ${color}55`;
+        }
+        const iconEl = document.getElementById('groupDetailIcon');
+        if (iconEl) iconEl.className = `fa-solid ${icon}`;
+        document.getElementById('groupDetailTotalSubs').textContent = formatNumber(cachedG.total_subscribers || 0);
+        document.getElementById('groupDetailTotalVideos').textContent = (cachedG.total_videos || 0).toLocaleString('vi-VN');
+        document.getElementById('groupDetailAvgViews').textContent = formatNumber(cachedG.avg_views || 0);
+    }
+
+    const tbody = document.getElementById('groupChannelsTableBody');
+    if (tbody) {
+        tbody.innerHTML = `<tr><td colspan="7" class="text-center py-4 text-muted"><i class="fa-solid fa-spinner fa-spin" style="font-size:20px; color:var(--accent-cyan); display:block; margin-bottom:8px;"></i>Đang tải danh sách kênh trong nhóm...</td></tr>`;
+    }
+
     try {
-        const res = await fetch(`/api/channel-groups/${groupId}`);
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 8000);
+        const res = await fetch(`/api/channel-groups/${groupId}`, { signal: controller.signal });
+        clearTimeout(timeoutId);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         if (data.status !== 'success' || !data.group) {
@@ -618,9 +661,19 @@ async function openGroupDetailModal(groupId) {
         if (searchInput) searchInput.value = '';
 
         renderChannelsInGroupTable(channels);
-        modal.style.display = 'flex';
     } catch (err) {
         console.error('Lỗi mở chi tiết nhóm:', err);
+        // Fallback: If network fetch aborted or failed, try showing channels from cachedSavedChannels if they belong to this group
+        if (window.cachedSavedChannels && window.cachedSavedChannels.length) {
+            const fallbackChannels = window.cachedSavedChannels.filter(c => Number(c.group_id) === Number(groupId));
+            if (fallbackChannels.length) {
+                renderChannelsInGroupTable(fallbackChannels);
+                return;
+            }
+        }
+        if (tbody) {
+            tbody.innerHTML = `<tr><td colspan="7" class="text-center py-4 text-danger"><i class="fa-solid fa-triangle-exclamation" style="font-size:20px; display:block; margin-bottom:8px;"></i>Không thể tải danh sách kênh (${err.message}). Vui lòng thử lại.</td></tr>`;
+        }
         showToast(err.message, true);
     }
 }

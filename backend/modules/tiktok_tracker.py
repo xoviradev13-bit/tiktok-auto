@@ -225,6 +225,55 @@ class TikTokTracker:
                         }
                     } catch(e) {}
 
+                    // 6. CÀO DANH SÁCH VIDEO TIKTOK STUDIO (THEO CHUẨN UNTITLED-6)
+                    let videosRaw = [];
+                    try {
+                        const ccEl = document.getElementById("__Creator_Center_Context__");
+                        if (ccEl && ccEl.textContent) {
+                            const s = ccEl.textContent.replace(/&quot;/g, '"').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>');
+                            const parsed = JSON.parse(s);
+                            const candidates = [
+                                parsed.firstBatchQueryItems?.item_list,
+                                parsed.firstBatchQueryItems?.itemList,
+                                parsed.item_list,
+                                parsed.itemList,
+                                parsed.post_list
+                            ];
+                            for (const b of candidates) {
+                                if (Array.isArray(b) && b.length > 0) {
+                                    videosRaw = b;
+                                    break;
+                                }
+                            }
+                        }
+                    } catch(e) {}
+                    if (!videosRaw.length) {
+                        try {
+                            const u = "/tiktok/creator/manage/item_list/v1/?aid=1988&app_name=tiktok_creator_center&device_platform=web_pc&channel=tiktok_web";
+                            const body = {
+                                cursor: 0,
+                                count: 30,
+                                size: 30,
+                                query: {
+                                    sort_orders: [{ field_name: "post_time", order: 2 }],
+                                    conditions: [],
+                                    is_recent_posts: false
+                                }
+                            };
+                            const fRes = await fetch(u, {
+                                method: "POST",
+                                headers: { "Content-Type": "application/json" },
+                                body: JSON.stringify(body),
+                                credentials: "include"
+                            });
+                            if (fRes.ok) {
+                                const fData = await fRes.json();
+                                const list = fData.item_list || fData.itemList || fData.data?.item_list || [];
+                                if (Array.isArray(list) && list.length > 0) videosRaw = list;
+                            }
+                        } catch(e) {}
+                    }
+
                     return {
                         isLoggedIn: true,
                         username: authUsername,
@@ -232,7 +281,8 @@ class TikTokTracker:
                         userId: authUserId,
                         secUid: authSecUid,
                         followersRaw: followersRaw,
-                        creatorProgram: creatorProgram
+                        creatorProgram: creatorProgram,
+                        videosRaw: videosRaw
                     };
                 }
             """)
@@ -244,6 +294,17 @@ class TikTokTracker:
             followers = parse_followers(raw.get("followersRaw"))
             creator_program = raw.get("creatorProgram") or ("active" if followers >= 10000 else "ineligible")
 
+            # Chuẩn hóa danh sách video cào được từ Browser
+            from backend.modules.gpm_profile_reader import parse_video_item_to_dict
+            raw_vids = raw.get("videosRaw") or []
+            browser_videos = []
+            seen_ids = set()
+            for it in raw_vids:
+                pv = parse_video_item_to_dict(it)
+                if pv and pv["video_id_str"] not in seen_ids:
+                    seen_ids.add(pv["video_id_str"])
+                    browser_videos.append(pv)
+
             return {
                 "is_logged_in": is_logged_in,
                 "username": username if is_logged_in else None,
@@ -253,6 +314,7 @@ class TikTokTracker:
                 "sec_uid": raw.get("secUid") if is_logged_in else None,
                 "followers": followers if is_logged_in else 0,
                 "creator_program": creator_program if is_logged_in else "unknown",
+                "videos": browser_videos,
                 "found": bool(is_logged_in and username)
             }
         except Exception as e:
@@ -306,7 +368,7 @@ class TikTokTracker:
                         except Exception as e:
                             log_event("WARNING", f"Lỗi sync_profile_channels khi quét profile {gpm_id}: {e}")
 
-                        from backend.database import get_connection, get_follower_thresholds
+                        from backend.database import get_follower_thresholds
                         from backend.modules.notifier import notifier
                         thresholds = get_follower_thresholds()
                         target_th = thresholds.get(plat, 1000)
@@ -406,6 +468,23 @@ class TikTokTracker:
                         platform="tiktok",
                         creator_program=cp_status
                     )
+
+                    # Tự động lưu video và tính lại Flop Status (ZeroRAM Path)
+                    z_videos = session_result.get("videos") or []
+                    try:
+                        from backend.modules.channel_evaluator import upsert_profile_videos, recalculate_profile_flop
+                        conn_z = get_connection()
+                        cur_z = conn_z.cursor()
+                        cur_z.execute("SELECT id FROM gpm_profiles WHERE gpm_id = ?", (gpm_id,))
+                        row_z = cur_z.fetchone()
+                        conn_z.close()
+                        if row_z:
+                            if z_videos:
+                                upsert_profile_videos(row_z["id"], z_videos)
+                            recalculate_profile_flop(row_z["id"])
+                    except Exception as ze:
+                        log_event("WARNING", f"Lỗi lưu video & tính Flop (ZeroRAM) cho {gpm_id}: {ze}")
+
                     log_event("INFO", f"✅ [ZeroRAM] {gpm_id}: @{u_name} ({n_name}, uid={t_uid}) - {f_count:,} followers ({v_7d:,} views 7d, KHÔNG MỞ BROWSER)")
                     return {
                         "success": True,
@@ -449,7 +528,8 @@ class TikTokTracker:
             result = {"username": None, "followers": 0, "found": False}
             try:
                 with sync_playwright() as p:
-                    browser = p.chromium.connect_over_cdp(f"http://{remote_address}")
+                    cdp_target = remote_address if remote_address.startswith("ws://") or remote_address.startswith("http://") else f"http://{remote_address}"
+                    browser = p.chromium.connect_over_cdp(cdp_target)
                     ctx = browser.contexts[0] if browser.contexts else browser.new_context()
 
                     page = None
@@ -532,6 +612,23 @@ class TikTokTracker:
                     creator_program=cp_status
                 )
                 account_health.update_health_status(gpm_id, "active", "")
+                
+                # Tự động lưu video và tính lại Flop Status (Browser Path)
+                b_videos = result.get("videos") or []
+                try:
+                    from backend.modules.channel_evaluator import upsert_profile_videos, recalculate_profile_flop
+                    conn_b = get_connection()
+                    cur_b = conn_b.cursor()
+                    cur_b.execute("SELECT id FROM gpm_profiles WHERE gpm_id = ?", (gpm_id,))
+                    row_b = cur_b.fetchone()
+                    conn_b.close()
+                    if row_b:
+                        if b_videos:
+                            upsert_profile_videos(row_b["id"], b_videos)
+                        recalculate_profile_flop(row_b["id"])
+                except Exception as be:
+                    log_event("WARNING", f"Lỗi lưu video & tính Flop (Browser) cho {gpm_id}: {be}")
+
                 log_event("INFO", f"✅ [Browser] Đã quét GPM profile {gpm_id}: @{u_name} ({n_name}, uid={t_uid}) - {f_count:,} followers (Đủ 10K: {update_res.get('eligible_10k')})")
                 return {
                     "success": True,
@@ -601,22 +698,34 @@ class TikTokTracker:
                 max_workers = 3
         max_workers = max(1, min(10, max_workers))
 
-        # Tự động đồng bộ với GPMLogin trước khi quét để thêm profile mới và xóa profile đã bị xóa trên GPM
+        # Tự động đồng bộ với GPMLogin trước khi quét để thêm profile mới, cập nhật group và xóa profile đã bị xóa trên GPM
         try:
             active_gpm_list = gpm_client.get_profiles()
+            group_map = {}
+            try:
+                group_map = gpm_client.list_groups()
+            except Exception:
+                pass
+
             if active_gpm_list:
                 conn_sync = get_connection()
                 cursor_sync = conn_sync.cursor()
                 active_ids = set()
                 for p in active_gpm_list:
                     active_ids.add(p["id"])
+                    g_id = str(p.get("group_id") or p.get("groupId") or "").strip()
+                    g_name = str(p.get("group_name") or p.get("groupName") or p.get("group") or "").strip()
+                    if not g_name and g_id in group_map:
+                        g_name = group_map[g_id]
                     cursor_sync.execute('''
-                        INSERT INTO gpm_profiles (gpm_id, name, raw_proxy)
-                        VALUES (?, ?, ?)
+                        INSERT INTO gpm_profiles (gpm_id, name, raw_proxy, group_id, group_name)
+                        VALUES (?, ?, ?, ?, ?)
                         ON CONFLICT(gpm_id) DO UPDATE SET
                             name = excluded.name,
-                            raw_proxy = excluded.raw_proxy
-                    ''', (p["id"], p["name"], p["raw_proxy"]))
+                            raw_proxy = excluded.raw_proxy,
+                            group_id = COALESCE(NULLIF(excluded.group_id, ''), gpm_profiles.group_id, ''),
+                            group_name = COALESCE(NULLIF(excluded.group_name, ''), gpm_profiles.group_name, '')
+                    ''', (p["id"], p["name"], p["raw_proxy"], g_id, g_name))
 
                 # Xóa các profile trong DB mà không còn tồn tại trên GPMLogin
                 cursor_sync.execute("SELECT gpm_id, name FROM gpm_profiles")
@@ -774,6 +883,15 @@ class TikTokTracker:
                                 break
                             time.sleep(30)
                 threading.Thread(target=_retry_busy_profiles, daemon=True).start()
+
+            # Tự động tính toán lại Flop Status cho toàn bộ profile sau khi hoàn tất quét
+            try:
+                from backend.modules.channel_evaluator import recalculate_all_profiles_flop
+                log_event("INFO", "⚡ [TIKTOK TRACKER] Hoàn tất quét. Đang tự động tính toán lại Flop Status cho toàn dàn...")
+                all_flops = recalculate_all_profiles_flop()
+                log_event("INFO", f"✅ [TIKTOK TRACKER] Đã cập nhật xong Flop Status cho {len(all_flops)} profiles.")
+            except Exception as flop_err:
+                log_event("WARNING", f"Lỗi tính Flop Status toàn dàn sau khi quét: {flop_err}")
 
             summary_msg = f"Hoàn tất quét {len(results)}/{total_cnt} profiles: {success_count} thành công"
             log_event("INFO", f"🏁 [TIKTOK TRACKER] {summary_msg}")

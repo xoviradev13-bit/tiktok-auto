@@ -105,7 +105,7 @@ function populateStudioChannelFilter() {
         const ch = cachedVideos[i].channel_name;
         if (ch) counts[ch] = (counts[ch] || 0) + 1;
     }
-    const channels = Object.keys(counts).sort();
+    const channels = Object.keys(counts).sort((a, b) => a.localeCompare(b, 'vi', { numeric: true, sensitivity: 'base' }));
     let html = '<option value="">Tất cả kênh nguồn (' + cachedVideos.length + ' video)</option>';
     for (let i = 0; i < channels.length; i++) {
         const ch = channels[i];

@@ -8,12 +8,24 @@ _PROBED_ENCODER: Optional[str] = None
 _ENCODER_FLAGS_CACHE: Optional[List[str]] = None
 
 def get_ffmpeg_binary() -> str:
-    """Tìm đường dẫn thực thi của FFmpeg"""
+    """Tìm đường dẫn thực thi của FFmpeg và đảm bảo ffmpeg.exe chuẩn tồn tại trong PATH"""
     try:
         import imageio_ffmpeg
         exe = imageio_ffmpeg.get_ffmpeg_exe()
         if exe and os.path.exists(exe):
-            return exe
+            bin_dir = os.path.dirname(os.path.abspath(exe))
+            # Đảm bảo có file ffmpeg.exe chuẩn để các công cụ như yt-dlp nhận diện
+            standard_exe = os.path.join(bin_dir, "ffmpeg.exe" if sys.platform == "win32" else "ffmpeg")
+            if not os.path.exists(standard_exe):
+                try:
+                    import shutil
+                    shutil.copy2(exe, standard_exe)
+                except Exception:
+                    pass
+            # Thêm thư mục chứa FFmpeg vào biến môi trường PATH
+            if bin_dir not in os.environ.get("PATH", ""):
+                os.environ["PATH"] = bin_dir + os.pathsep + os.environ.get("PATH", "")
+            return standard_exe if os.path.exists(standard_exe) else exe
     except ImportError:
         pass
 

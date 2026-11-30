@@ -1,15 +1,115 @@
 import sqlite3
 import json
+import queue
+import threading
+import atexit
 from datetime import datetime
 from typing import Dict, Any, List, Optional
 from backend.config import DB_PATH
+
+_log_queue = queue.Queue(maxsize=20000)
+_log_worker_started = False
+_log_worker_lock = threading.Lock()
+
+def _log_worker_loop():
+    while True:
+        items = []
+        try:
+            first_item = _log_queue.get(timeout=0.35)
+            items.append(first_item)
+            while len(items) < 150:
+                try:
+                    items.append(_log_queue.get_nowait())
+                except queue.Empty:
+                    break
+        except queue.Empty:
+            continue
+
+        if not items:
+            continue
+
+        system_rows = []
+        campaign_rows = []
+        for it in items:
+            t = it[0]
+            if t == 'sys':
+                system_rows.append((it[1], it[2], it[3], it[4]))
+            elif t == 'camp':
+                campaign_rows.append((it[1], it[2], it[3], it[4], it[5], it[6]))
+                system_rows.append((it[2], f"[Chiến dịch #{it[1]}] {it[4]}", it[5], it[6]))
+
+        try:
+            conn = get_connection()
+            cursor = conn.cursor()
+            if system_rows:
+                cursor.executemany(
+                    "INSERT INTO system_logs (level, message, details, created_at) VALUES (?, ?, ?, ?)",
+                    system_rows
+                )
+            if campaign_rows:
+                cursor.executemany(
+                    "INSERT INTO campaign_logs (campaign_id, level, action, message, details, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    campaign_rows
+                )
+            conn.commit()
+            conn.close()
+        except Exception as e:
+            print(f"[ASYNC LOG BATCH ERROR] {e}")
+
+def _ensure_log_worker_started():
+    global _log_worker_started
+    if _log_worker_started:
+        return
+    with _log_worker_lock:
+        if not _log_worker_started:
+            t = threading.Thread(target=_log_worker_loop, name="AsyncDbLogger", daemon=True)
+            t.start()
+            _log_worker_started = True
+
+def flush_logs():
+    """Xả hết log còn đọng trong queue (dùng khi shutdown)"""
+    items = []
+    while not _log_queue.empty():
+        try:
+            items.append(_log_queue.get_nowait())
+        except queue.Empty:
+            break
+    if not items:
+        return
+    system_rows = []
+    campaign_rows = []
+    for it in items:
+        t = it[0]
+        if t == 'sys':
+            system_rows.append((it[1], it[2], it[3], it[4]))
+        elif t == 'camp':
+            campaign_rows.append((it[1], it[2], it[3], it[4], it[5], it[6]))
+            system_rows.append((it[2], f"[Chiến dịch #{it[1]}] {it[4]}", it[5], it[6]))
+    try:
+        conn = get_connection()
+        cursor = conn.cursor()
+        if system_rows:
+            cursor.executemany(
+                "INSERT INTO system_logs (level, message, details, created_at) VALUES (?, ?, ?, ?)",
+                system_rows
+            )
+        if campaign_rows:
+            cursor.executemany(
+                "INSERT INTO campaign_logs (campaign_id, level, action, message, details, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                campaign_rows
+            )
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass
+
+atexit.register(flush_logs)
 
 def get_connection():
     conn = sqlite3.connect(DB_PATH, timeout=60.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout = 60000")
     try:
-        conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA synchronous = NORMAL")
         conn.execute("PRAGMA cache_size = -64000")
         conn.execute("PRAGMA temp_store = MEMORY")
@@ -41,7 +141,7 @@ def init_db():
         last_upload_date TEXT,
         is_active INTEGER DEFAULT 1,
         auto_download INTEGER DEFAULT 1,
-        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        created_at TEXT DEFAULT (datetime('now', 'localtime'))
     )
     ''')
 
@@ -134,7 +234,7 @@ def init_db():
         ai_tags TEXT,
         status TEXT DEFAULT 'pending', -- pending, downloaded, rendering, rendered, uploaded, error
         error_message TEXT,
-        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        created_at TEXT DEFAULT (datetime('now', 'localtime'))
     )
     ''')
 
@@ -150,7 +250,7 @@ def init_db():
         yt_video_id TEXT UNIQUE,
         channel_id TEXT,
         title TEXT,
-        downloaded_at TEXT DEFAULT CURRENT_TIMESTAMP
+        downloaded_at TEXT DEFAULT (datetime('now', 'localtime'))
     )
     ''')
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_dl_hist_vid ON download_history(yt_video_id)")
@@ -184,7 +284,7 @@ def init_db():
         last_checked TEXT,
         status TEXT DEFAULT 'active',
         status_reason TEXT DEFAULT '',
-        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        created_at TEXT DEFAULT (datetime('now', 'localtime'))
     )
     ''')
 
@@ -236,7 +336,7 @@ def init_db():
         is_default INTEGER DEFAULT 0,
         followers_count INTEGER DEFAULT 0,
         notify_status TEXT DEFAULT 'tracking',
-        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        created_at TEXT DEFAULT (datetime('now', 'localtime')),
         UNIQUE(gpm_id, platform, channel_id)
     )
     ''')
@@ -263,7 +363,7 @@ def init_db():
         scheduled_time TEXT,
         uploaded_at TEXT,
         error_message TEXT,
-        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        created_at TEXT DEFAULT (datetime('now', 'localtime')),
         FOREIGN KEY (video_id) REFERENCES videos(id),
         FOREIGN KEY (gpm_profile_id) REFERENCES gpm_profiles(id)
     )
@@ -303,7 +403,7 @@ def init_db():
         likes_count INTEGER DEFAULT 0,
         video_status TEXT DEFAULT 'published', -- published, under_review, restricted, removed
         posted_at TEXT,
-        scraped_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        scraped_at TEXT DEFAULT (datetime('now', 'localtime')),
         FOREIGN KEY (gpm_profile_id) REFERENCES gpm_profiles(id),
         UNIQUE(gpm_profile_id, video_id_str)
     )
@@ -317,7 +417,7 @@ def init_db():
         level TEXT DEFAULT 'INFO',
         message TEXT,
         details TEXT,
-        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        created_at TEXT DEFAULT (datetime('now', 'localtime'))
     )
     ''')
 
@@ -341,7 +441,7 @@ def init_db():
         notify_daily_report INTEGER DEFAULT 1,
         daily_report_time TEXT DEFAULT '21:00',
         last_daily_report TEXT DEFAULT '',
-        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        created_at TEXT DEFAULT (datetime('now', 'localtime'))
     )
     ''')
 
@@ -411,7 +511,7 @@ def init_db():
         daily_limit INTEGER DEFAULT 3,
         post_schedule TEXT DEFAULT '11:30, 18:00, 20:30',
         is_active INTEGER DEFAULT 1,
-        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        created_at TEXT DEFAULT (datetime('now', 'localtime')),
         FOREIGN KEY (channel_id) REFERENCES channels(channel_id),
         FOREIGN KEY (gpm_profile_id) REFERENCES gpm_profiles(id)
     )
@@ -505,7 +605,7 @@ def init_db():
         action TEXT DEFAULT 'system',
         message TEXT,
         details TEXT DEFAULT '',
-        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        created_at TEXT DEFAULT (datetime('now', 'localtime')),
         FOREIGN KEY (campaign_id) REFERENCES campaigns(id) ON DELETE CASCADE
     )
     ''')
@@ -524,7 +624,7 @@ def init_db():
         executed_at TEXT,
         payload TEXT DEFAULT '', -- JSON text lưu trữ câu hỏi mồi, các reply đã gửi, ngôn ngữ
         error_message TEXT DEFAULT '',
-        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        created_at TEXT DEFAULT (datetime('now', 'localtime')),
         FOREIGN KEY (upload_task_id) REFERENCES upload_tasks(id),
         FOREIGN KEY (campaign_id) REFERENCES campaigns(id),
         FOREIGN KEY (gpm_profile_id) REFERENCES gpm_profiles(id)
@@ -548,7 +648,7 @@ def init_db():
         duration_ms INTEGER DEFAULT 0,
         status TEXT DEFAULT 'success',
         error_message TEXT DEFAULT '',
-        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        created_at TEXT DEFAULT (datetime('now', 'localtime'))
     )
     ''')
 
@@ -567,6 +667,7 @@ def init_db():
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_videos_status ON videos(status)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_videos_created ON videos(created_at DESC)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_channels_active ON channels(is_active, auto_download)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_channels_group_id ON channels(group_id)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_gpm_profiles_gpm_id ON gpm_profiles(gpm_id)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_gpm_profiles_platform ON gpm_profiles(platform)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_gpm_profiles_browser_type ON gpm_profiles(browser_type)")
@@ -574,22 +675,27 @@ def init_db():
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_gpm_profiles_followers ON gpm_profiles(followers_count DESC)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_profile_channels_gpm ON profile_channels(gpm_id, platform)")
 
+    # Chuẩn hóa múi giờ: Chuyển các bản ghi UTC 01:xx sáng nay (30/11) sang Giờ Việt Nam 08:xx
+    try:
+        cursor.execute("UPDATE videos SET created_at = datetime(created_at, '+7 hours') WHERE created_at LIKE '2026-11-30 01:%'")
+        cursor.execute("UPDATE upload_tasks SET created_at = datetime(created_at, '+7 hours') WHERE created_at LIKE '2026-11-30 01:%'")
+        cursor.execute("UPDATE download_history SET downloaded_at = datetime(downloaded_at, '+7 hours') WHERE downloaded_at LIKE '2026-11-30 01:%'")
+        cursor.execute("UPDATE system_logs SET created_at = datetime(created_at, '+7 hours') WHERE created_at LIKE '2026-11-30 01:%'")
+        cursor.execute("UPDATE campaign_logs SET created_at = datetime(created_at, '+7 hours') WHERE created_at LIKE '2026-11-30 01:%'")
+    except Exception:
+        pass
+
     conn.commit()
     conn.close()
 
 def log_event(level: str, message: str, details: str = ""):
-    # 1. Ghi vào SQLite system_logs
+    # 1. Đưa vào Queue bất đồng bộ (trả về ngay trong 0.001ms, không nghẽn khóa DB)
+    _ensure_log_worker_started()
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     try:
-        conn = get_connection()
-        cursor = conn.cursor()
-        cursor.execute(
-            "INSERT INTO system_logs (level, message, details) VALUES (?, ?, ?)",
-            (level, message, details)
-        )
-        conn.commit()
-        conn.close()
-    except Exception as e:
-        print(f"[DB LOG ERROR] {e}")
+        _log_queue.put_nowait(('sys', level, message, details, now_str))
+    except Exception:
+        pass
 
     # 2. Ghi song song vào file app.log chi tiết
     try:
@@ -613,23 +719,15 @@ def log_event(level: str, message: str, details: str = ""):
 def log_campaign_event(campaign_id: Optional[int], level: str, action: str, message: str, details: str = ""):
     if not campaign_id:
         return
+    # 1. Đưa vào Queue bất đồng bộ (trả về ngay trong 0.001ms, không nghẽn khóa DB)
+    _ensure_log_worker_started()
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     try:
-        conn = get_connection()
-        cursor = conn.cursor()
-        cursor.execute(
-            "INSERT INTO campaign_logs (campaign_id, level, action, message, details) VALUES (?, ?, ?, ?, ?)",
-            (campaign_id, level, action, message, details)
-        )
-        cursor.execute(
-            "INSERT INTO system_logs (level, message, details) VALUES (?, ?, ?)",
-            (level, f"[Chiến dịch #{campaign_id}] {message}", details)
-        )
-        conn.commit()
-        conn.close()
-    except Exception as e:
-        print(f"[CAMPAIGN LOG ERROR] {e}")
+        _log_queue.put_nowait(('camp', campaign_id, level, action, message, details, now_str))
+    except Exception:
+        pass
 
-    # Ghi song song vào file app.log chi tiết
+    # 2. Ghi song song vào file app.log chi tiết
     try:
         from backend.logger import get_logger
         l = get_logger("system")

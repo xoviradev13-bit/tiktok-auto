@@ -68,6 +68,7 @@ class YouTubeDownloader:
             'quiet': False,
             'no_warnings': True,
             'ignoreerrors': False,
+            'noplaylist': True,
             'retries': 5,
             'fragment_retries': 5,
             # Use node.js as JS runtime (node v20 is installed; deno is not)
@@ -84,8 +85,24 @@ class YouTubeDownloader:
             },
         }
 
+        # Cấu hình FFmpeg location cho yt-dlp & external downloaders (m3u8, HLS)
+        try:
+            from backend.modules.video_core.hardware_accel import get_ffmpeg_binary
+            ff_bin = get_ffmpeg_binary()
+            if ff_bin and os.path.exists(ff_bin):
+                ff_dir = os.path.dirname(os.path.abspath(ff_bin))
+                ydl_opts['ffmpeg_location'] = ff_dir
+                if ff_dir not in os.environ.get("PATH", ""):
+                    os.environ["PATH"] = ff_dir + os.pathsep + os.environ.get("PATH", "")
+        except Exception:
+            pass
+
         # Filter duration & video type (Shorts <= 180s vs Long-form > 180s)
         def duration_filter(info_dict, *, incomplete=False):
+            # Bỏ qua livestream đang phát trực tiếp hoặc sắp diễn ra
+            if info_dict.get('is_live') or info_dict.get('live_status') in ('is_live', 'is_upcoming', 'post_live'):
+                return "Bỏ qua video Livestream đang phát sóng trực tiếp"
+
             dur = info_dict.get('duration')
             if dur is not None:
                 is_short = (dur <= 180)
@@ -140,6 +157,11 @@ class YouTubeDownloader:
                 channel_id = info.get('channel_id')
                 tags = ",".join(info.get('tags', [])[:10])
 
+                # Bỏ qua livestream đang phát
+                if info.get('is_live') or info.get('live_status') in ('is_live', 'is_upcoming'):
+                    log_event("INFO", f"Bỏ qua tải '{title}': Video là Livestream đang phát sóng trực tiếp")
+                    return None
+
                 # Secondary safeguard for duration & video type
                 if duration:
                     is_short = (duration <= 180)
@@ -181,24 +203,26 @@ class YouTubeDownloader:
                     return None
 
                 # Lưu vào database
+                from datetime import datetime
+                now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 conn = get_connection()
                 cursor = conn.cursor()
                 cursor.execute('''
                 INSERT INTO videos (
                     channel_id, yt_video_id, title, original_url, duration, 
-                    download_path, ai_tags, status, error_message
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'downloaded', NULL)
+                    download_path, ai_tags, status, error_message, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'downloaded', NULL, ?)
                 ON CONFLICT(yt_video_id) DO UPDATE SET
                     download_path=excluded.download_path,
                     status='downloaded',
                     error_message=NULL
-                ''', (channel_id, video_id, title, video_url, duration, downloaded_file, tags))
+                ''', (channel_id, video_id, title, video_url, duration, downloaded_file, tags, now_str))
 
                 # Ghi nhận vào lịch sử chống trùng lặp vĩnh viễn
                 cursor.execute('''
-                    INSERT OR IGNORE INTO download_history (yt_video_id, channel_id, title)
-                    VALUES (?, ?, ?)
-                ''', (video_id, channel_id, title))
+                    INSERT OR IGNORE INTO download_history (yt_video_id, channel_id, title, downloaded_at)
+                    VALUES (?, ?, ?, ?)
+                ''', (video_id, channel_id, title, now_str))
                 
                 cursor.execute("SELECT id FROM videos WHERE yt_video_id = ?", (video_id,))
                 row = cursor.fetchone()
@@ -235,15 +259,17 @@ class YouTubeDownloader:
                 m = re.search(r'(?:v=|\/shorts\/|\/be\/)([a-zA-Z0-9_-]{11})', video_url)
                 if m:
                     extracted_id = m.group(1)
+                    from datetime import datetime
+                    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                     conn = get_connection()
                     cursor = conn.cursor()
                     cursor.execute('''
-                        INSERT INTO videos (yt_video_id, original_url, status, error_message)
-                        VALUES (?, ?, 'error', ?)
+                        INSERT INTO videos (yt_video_id, original_url, status, error_message, created_at)
+                        VALUES (?, ?, 'error', ?, ?)
                         ON CONFLICT(yt_video_id) DO UPDATE SET
                             status = 'error',
                             error_message = excluded.error_message
-                    ''', (extracted_id, video_url, classified["message"]))
+                    ''', (extracted_id, video_url, classified["message"], now_str))
                     conn.commit()
                     conn.close()
             except Exception:

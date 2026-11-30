@@ -13,6 +13,21 @@ async function loadSavedChannels(btn) {
         btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Đang tải...';
     }
 
+    const tbody = document.getElementById('savedChannelsBody');
+    if (tbody && (!cachedSavedChannels || cachedSavedChannels.length === 0)) {
+        tbody.innerHTML = `
+            <tr>
+                <td colspan="12" class="text-center py-5 text-muted" style="vertical-align: middle;">
+                    <div style="display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 30px 0;">
+                        <i class="fa-solid fa-spinner fa-spin text-cyan" style="font-size: 26px;"></i>
+                        <span style="font-size: 14px; font-weight: 600; color: #fff;">Đang nạp danh sách kênh YouTube đã lưu...</span>
+                        <span style="font-size: 12px; color: var(--text-muted);">Đang tải dữ liệu số video và trạng thái giám sát...</span>
+                    </div>
+                </td>
+            </tr>
+        `;
+    }
+
     try {
         const res = await fetch('/api/youtube/channels');
         if (!res.ok) {
@@ -420,9 +435,13 @@ function getFilteredSavedChannels() {
             if (savedSortField === 'title') {
                 const ta = a.display_name || a.title || '';
                 const tb = b.display_name || b.title || '';
-                res = ta.localeCompare(tb, 'vi', { sensitivity: 'base' });
+                res = ta.localeCompare(tb, 'vi', { numeric: true, sensitivity: 'base' });
             } else if (savedSortField === 'country') {
-                res = (a.country || '').localeCompare(b.country || '');
+                res = (a.country || '').localeCompare(b.country || '', 'vi', { numeric: true, sensitivity: 'base' });
+            } else if (savedSortField === 'group_name' || savedSortField === 'group') {
+                res = (a.group_name || '').localeCompare(b.group_name || '', 'vi', { numeric: true, sensitivity: 'base' });
+            } else if (savedSortField === 'campaign_name' || savedSortField === 'campaign') {
+                res = (a.campaign_name || '').localeCompare(b.campaign_name || '', 'vi', { numeric: true, sensitivity: 'base' });
             } else if (savedSortField === 'subscriber_count') {
                 res = (a.subscriber_count || 0) - (b.subscriber_count || 0);
             } else if (savedSortField === 'video_count') {
@@ -807,7 +826,7 @@ async function toggleChannelStatusInline(channelId, checkbox) {
                 ch.auto_download = data.is_active;
             }
             populateSavedCountryFilterOptions(cachedSavedChannels);
-        renderSavedChannelsTable();
+            renderSavedChannelsTable();
             const activeCount = cachedSavedChannels.filter(c => c.is_active === 1).length;
             const elActive = document.getElementById('savedCountActive');
             if (elActive) elActive.textContent = activeCount;
@@ -850,7 +869,7 @@ async function refreshChannelStatsFromMenu(channelId, btn) {
                 }
             }
             populateSavedCountryFilterOptions(cachedSavedChannels);
-        renderSavedChannelsTable();
+            renderSavedChannelsTable();
         } else {
             showToast('Lỗi cập nhật: ' + (data.detail || data.message || 'Không thể làm mới chỉ số'), true);
         }
@@ -894,7 +913,7 @@ async function refreshActiveChannelStats(btn) {
                 }
                 openChannelDetailModal(activeDetailChannel);
                 populateSavedCountryFilterOptions(cachedSavedChannels);
-        renderSavedChannelsTable();
+                renderSavedChannelsTable();
             }
         } else {
             showToast('Lỗi cập nhật: ' + (data.detail || data.message || 'Không thể làm mới chỉ số'), true);

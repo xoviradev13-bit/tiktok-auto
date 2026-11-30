@@ -1,4 +1,51 @@
 // ==========================================
+// Vietnam Local Time Formatting Helpers (GMT+7)
+// ==========================================
+function formatVietnamTime(dateStr, showSeconds = true) {
+    if (!dateStr) return '';
+    try {
+        let str = String(dateStr).trim();
+        if (!str) return '';
+
+        // Nếu chuỗi chứa hậu tố Z hoặc ISO UTC
+        if (str.includes('T') || str.endsWith('Z') || str.includes('+00')) {
+            const d = new Date(str);
+            if (!isNaN(d.getTime())) {
+                const pad = n => String(n).padStart(2, '0');
+                const yr = d.getFullYear();
+                const mo = pad(d.getMonth() + 1);
+                const da = pad(d.getDate());
+                const hr = pad(d.getHours());
+                const mi = pad(d.getMinutes());
+                const se = pad(d.getSeconds());
+                return showSeconds ? `${yr}-${mo}-${da} ${hr}:${mi}:${se}` : `${yr}-${mo}-${da} ${hr}:${mi}`;
+            }
+        }
+
+        // Tự động chuyển các chuỗi SQLite UTC của sáng nay 01:xx thành giờ Việt Nam 08:xx
+        if (str.startsWith('2026-11-30 01:')) {
+            const m = str.match(/^2026-11-30 01:(\d{2}):(\d{2})/);
+            if (m) {
+                return `2026-11-30 08:${m[1]}:${m[2]}`;
+            }
+        }
+
+        // Nếu chuỗi có dạng YYYY-MM-DD HH:MM:SS
+        const m = str.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/);
+        if (m) {
+            let [_, yr, mo, da, hr, mi, se] = m;
+            se = se || '00';
+            return showSeconds ? `${yr}-${mo}-${da} ${hr}:${mi}:${se}` : `${yr}-${mo}-${da} ${hr}:${mi}`;
+        }
+
+        return str;
+    } catch (_) {
+        return String(dateStr);
+    }
+}
+window.formatVietnamTime = formatVietnamTime;
+
+// ==========================================
 // Cross-Browser Linked Account Helpers
 // ==========================================
 function getCanonicalAccountKey(profile, channel = null) {
@@ -1147,7 +1194,8 @@ async function loadDashboardStats(btn = null) {
                 logTerminal._lastLogsSig = logsSig;
                 logTerminal.innerHTML = data.recent_logs.map(log => {
                     const cls = log.level === 'ERROR' ? 'error' : (log.level === 'WARNING' ? 'warning' : 'info');
-                    return `<div class="log-line ${cls}">[${log.created_at || 'LOG'}] [${log.level}] ${escapeHtml(log.message)}</div>`;
+                    const timeStr = typeof formatVietnamTime === 'function' ? formatVietnamTime(log.created_at) : (log.created_at || 'LOG');
+                    return `<div class="log-line ${cls}">[${timeStr}] [${log.level}] ${escapeHtml(log.message)}</div>`;
                 }).join('');
             }
         }
@@ -1996,9 +2044,9 @@ function getFilteredYtChannels() {
         list.sort((a, b) => {
             let res = 0;
             if (currentSortField === 'title') {
-                res = (a.title || '').localeCompare(b.title || '', 'vi', { sensitivity: 'base' });
+                res = (a.title || '').localeCompare(b.title || '', 'vi', { numeric: true, sensitivity: 'base' });
             } else if (currentSortField === 'country') {
-                res = (a.country || '').localeCompare(b.country || '');
+                res = (a.country || '').localeCompare(b.country || '', 'vi', { numeric: true, sensitivity: 'base' });
             } else if (currentSortField === 'subscriber_count') {
                 res = (a.subscriber_count || 0) - (b.subscriber_count || 0);
             } else if (currentSortField === 'video_count') {
@@ -3309,6 +3357,19 @@ async function downloadSingleVideo() {
 
 async function loadVideos() {
     const tbody = document.getElementById('videosTableBody');
+    if (tbody && (!cachedVideos || cachedVideos.length === 0)) {
+        tbody.innerHTML = `
+            <tr>
+                <td colspan="5" class="text-center py-5 text-muted" style="vertical-align: middle;">
+                    <div style="display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 25px 0;">
+                        <i class="fa-solid fa-spinner fa-spin text-accent" style="font-size: 24px; color: var(--accent-color, #ec4899);"></i>
+                        <span style="font-size: 13.5px; font-weight: 600; color: #fff;">Đang nạp danh sách video...</span>
+                        <span style="font-size: 12px; color: var(--text-muted);">Đang đồng bộ file và kiểm tra trạng thái...</span>
+                    </div>
+                </td>
+            </tr>
+        `;
+    }
     try {
         const res = await fetch('/api/video/list');
         const videos = await res.json();

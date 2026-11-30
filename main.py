@@ -2,6 +2,8 @@ import sys
 import os
 import time
 import threading
+import traceback
+import atexit
 import webbrowser
 import uvicorn
 
@@ -54,9 +56,57 @@ def kill_process_on_port(port: int):
 
 def start_server():
     """Khởi động máy chủ FastAPI Local"""
-    config = uvicorn.Config("backend.app:app", host=SERVER_HOST, port=SERVER_PORT, log_level="warning")
-    server = uvicorn.Server(config)
-    server.run()
+    try:
+        config = uvicorn.Config("backend.app:app", host=SERVER_HOST, port=SERVER_PORT, log_level="warning")
+        server = uvicorn.Server(config)
+        server.run()
+    except Exception as e:
+        err_tb = traceback.format_exc()
+        logger.critical(f"[SERVER CRASH] Máy chủ FastAPI dừng bất ngờ: {e}\n{err_tb}")
+        try:
+            log_event("CRITICAL", f"[SERVER CRASH] Máy chủ FastAPI dừng bất ngờ: {e}", details=err_tb)
+        except Exception:
+            pass
+
+def install_crash_and_exit_hooks():
+    """Ghi nhận mọi lỗi crash không bắt được (MainThread & Background Threads) và sự kiện thoát tiến trình."""
+    def _main_excepthook(exc_type, exc_value, exc_tb):
+        if issubclass(exc_type, KeyboardInterrupt):
+            sys.__excepthook__(exc_type, exc_value, exc_tb)
+            return
+        tb_str = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+        logger.critical(f"[UNHANDLED CRASH] Lỗi nghiêm trọng trên MainThread: {exc_value}\n{tb_str}")
+        try:
+            log_event("CRITICAL", f"[UNHANDLED CRASH] MainThread: {exc_value}", details=tb_str)
+        except Exception:
+            pass
+
+    def _thread_excepthook(args):
+        tb_str = "".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback))
+        t_name = getattr(args.thread, "name", "UnknownThread")
+        logger.error(f"[THREAD CRASH] Luồng '{t_name}' gặp lỗi chưa xử lý: {args.exc_value}\n{tb_str}")
+        try:
+            log_event("ERROR", f"[THREAD CRASH] Luồng '{t_name}': {args.exc_value}", details=tb_str)
+        except Exception:
+            pass
+
+    def _on_process_exit():
+        try:
+            from backend.modules.tray_manager import is_user_exiting
+            user_exit = is_user_exiting()
+        except Exception:
+            user_exit = False
+        msg = f"[SYSTEM EXIT] Tiến trình ClipFlow kết thúc (chủ động từ người dùng: {user_exit})."
+        logger.info(msg)
+        try:
+            log_event("INFO" if user_exit else "WARNING", msg)
+        except Exception:
+            pass
+
+    sys.excepthook = _main_excepthook
+    if hasattr(threading, "excepthook"):
+        threading.excepthook = _thread_excepthook
+    atexit.register(_on_process_exit)
 
 def apply_native_window_icon(window_title: str):
     """Gán icon thương hiệu ClipFlow vào thanh tiêu đề Native Window (thay thế icon Python)"""
@@ -143,7 +193,19 @@ def acquire_single_instance_lock() -> bool:
             user32.SetForegroundWindow(hwnd)
             return False
         else:
-            print("[INSTANCE] Phát hiện tiến trình cũ chạy ngầm không có cửa sổ Desktop. Đang giải phóng để mở Desktop App...")
+            # Kiểm tra xem backend FastAPI có đang chạy ngầm bình thường không (ví dụ chế độ headless/fallback)
+            import urllib.request
+            try:
+                req = urllib.request.Request(f"http://{SERVER_HOST}:{SERVER_PORT}/api/dashboard/stats", headers={"User-Agent": "ClipFlow-InstanceCheck"})
+                with urllib.request.urlopen(req, timeout=1.5) as resp:
+                    if resp.status < 500:
+                        print("[INSTANCE] ClipFlow đang chạy ngầm ổn định. Đang mở giao diện trên trình duyệt...")
+                        webbrowser.open(f"http://{SERVER_HOST}:{SERVER_PORT}")
+                        return False
+            except Exception:
+                pass
+            print("[INSTANCE] Phát hiện tiến trình cũ bị treo không phản hồi. Đang giải phóng để mở Desktop App...")
+            logger.warning("[INSTANCE] Giải phóng tiến trình cũ không phản hồi trên cổng %s", SERVER_PORT)
             kernel32.CloseHandle(handle)
             kill_process_on_port(SERVER_PORT)
             time.sleep(0.6)
@@ -156,6 +218,7 @@ if __name__ == "__main__":
     if not acquire_single_instance_lock():
         sys.exit(0)
     init_db()
+    install_crash_and_exit_hooks()
     log_event("INFO", "Khởi động ứng dụng Desktop ClipFlow...")
 
     # Giải phóng port nếu bị kẹt từ phiên trước
@@ -221,9 +284,10 @@ if __name__ == "__main__":
     is_minimized_boot = "--minimized" in sys.argv or "--tray" in sys.argv
 
     # Khởi tạo System Tray Icon (chạy độc lập trên background thread)
-    from backend.modules.tray_manager import setup_tray
+    from backend.modules.tray_manager import setup_tray, is_user_exiting
 
     # Chạy giao diện Desktop trên Main Thread (Bắt buộc cho Windows GUI)
+    webview_started_ok = False
     if webview:
         try:
             window_title = "ClipFlow & AI Video Engine"
@@ -241,17 +305,22 @@ if __name__ == "__main__":
             apply_native_window_icon(window_title)
             if is_minimized_boot:
                 print("🔒 [BOOT] Khởi động ngầm thành công. Ứng dụng đang chạy trong Khay Hệ Thống.")
+            webview_started_ok = True
             webview.start()
-            sys.exit(0)
+            if is_user_exiting():
+                sys.exit(0)
+            log_event("WARNING", "⚠️ [WATCHDOG] Cửa sổ WebView đã đóng bất ngờ (không phải do người dùng bấm Thoát). Hệ thống tự động chuyển sang chế độ chạy ngầm (System Tray + Scheduler vẫn hoạt động bình thường)!")
         except Exception as e:
-            print(f"[UI] Không thể mở pywebview window: {e}. Đang chuyển sang trình duyệt...")
+            err_tb = traceback.format_exc()
+            print(f"[UI] Không thể mở/duy trì pywebview window: {e}. Đang chuyển sang chạy ngầm...")
+            log_event("ERROR", f"[UI CRASH] Lỗi cửa sổ pywebview: {e}", details=err_tb)
 
-    # Fallback nếu không dùng pywebview: Mở trình duyệt mặc định và giữ main thread sống
+    # Fallback / Keep-Alive: Giữ main thread sống để FastAPI, Scheduler và System Tray chạy 24/7
     setup_tray(window=None)
-    if not is_minimized_boot:
+    if not webview_started_ok and not is_minimized_boot:
         webbrowser.open(dashboard_url)
     try:
-        while True:
+        while not is_user_exiting():
             time.sleep(1)
     except KeyboardInterrupt:
         print("\n[STOP] Đã dừng ứng dụng.")

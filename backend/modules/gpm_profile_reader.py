@@ -25,6 +25,7 @@ import json
 import time
 import re
 import requests
+from datetime import datetime, timezone, timedelta
 from typing import Optional, Dict, Any, List
 from concurrent.futures import ThreadPoolExecutor
 from backend.database import log_event
@@ -240,6 +241,168 @@ def load_all_profile_cookies(profile_id: str, storage_path_hint: Optional[str] =
     return None
 
 
+def safe_video_id(item: Any) -> str:
+    """Trích xuất ID video an toàn dạng chuỗi (chống tràn số nguyên lớn theo chuẩn Untitled-6)."""
+    if isinstance(item, (int, str)):
+        s = str(item).strip()
+        if s.isdigit() and len(s) >= 5:
+            return s
+        return s
+    if isinstance(item, dict):
+        for k in ["video_id_str", "item_id", "aweme_id", "id", "video_id"]:
+            v = item.get(k)
+            if v is not None and str(v).strip():
+                s = str(v).strip()
+                if s.isdigit() and len(s) >= 5:
+                    return s
+        ts = item.get("createTime") or item.get("create_time") or item.get("post_time") or 0
+        desc = str(item.get("desc") or item.get("title") or "")[:40]
+        return f"vid_{ts}_{abs(hash(desc)) % 1000000}"
+    return str(item or "")
+
+
+def parse_video_item_to_dict(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Chuẩn hóa cấu trúc video sang format DB, múi giờ Việt Nam (GMT+7)."""
+    vid = safe_video_id(item)
+    if not vid:
+        return None
+    title = str(item.get("desc") or item.get("title") or item.get("video_name") or "No title").strip()
+    
+    stats = item.get("statistics") or item.get("stats") or {}
+    views = 0
+    for vk in ["play_count", "playCount", "views"]:
+        raw_v = item.get(vk) if item.get(vk) is not None else stats.get(vk)
+        if raw_v is not None:
+            try:
+                views = int(raw_v)
+                break
+            except Exception:
+                pass
+                
+    likes = 0
+    for lk in ["digg_count", "diggCount", "like_count", "likeCount", "likes"]:
+        raw_l = item.get(lk) if item.get(lk) is not None else stats.get(lk)
+        if raw_l is not None:
+            try:
+                likes = int(raw_l)
+                break
+            except Exception:
+                pass
+
+    raw_time = item.get("post_time") or item.get("create_time") or item.get("createTime") or item.get("publish_date_unix_time")
+    from datetime import timezone, timedelta
+    vn_tz = timezone(timedelta(hours=7))
+    if raw_time:
+        try:
+            ts = float(raw_time)
+            if ts > 1e11:
+                ts = ts / 1000.0
+            posted_at = datetime.fromtimestamp(ts, tz=vn_tz).strftime("%Y-%m-%d %H:%M:%S")
+        except Exception:
+            posted_at = datetime.now(vn_tz).strftime("%Y-%m-%d %H:%M:%S")
+    else:
+        posted_at = datetime.now(vn_tz).strftime("%Y-%m-%d %H:%M:%S")
+
+    return {
+        "id": vid,
+        "video_id_str": vid,
+        "title": title,
+        "views": views,
+        "views_count": views,
+        "likes": likes,
+        "likes_count": likes,
+        "status": "published",
+        "posted_at": posted_at
+    }
+
+
+def fetch_tiktok_studio_videos(
+    sess: requests.Session,
+    username: Optional[str] = None,
+    sec_uid: Optional[str] = None,
+    max_count: int = 30
+) -> List[Dict[str, Any]]:
+    """
+    Cào danh sách video gần nhất của kênh TikTok trực tiếp từ TikTok Studio (chuẩn Untitled-6).
+    1. Gọi in-page API: POST /tiktok/creator/manage/item_list/v1/
+    2. Đọc context __Creator_Center_Context__ từ trang /tiktokstudio/content
+    3. Fallback: Aweme API /aweme/v1/aweme/post/
+    """
+    raw_items = []
+    seen_ids = set()
+
+    # Cách 1: API nội bộ TikTok Studio /tiktok/creator/manage/item_list/v1/
+    try:
+        url = "https://www.tiktok.com/tiktok/creator/manage/item_list/v1/?aid=1988&app_name=tiktok_creator_center&device_platform=web_pc&channel=tiktok_web"
+        body = {
+            "cursor": 0,
+            "count": max_count,
+            "size": max_count,
+            "query": {
+                "sort_orders": [{"field_name": "post_time", "order": 2}],
+                "conditions": [],
+                "is_recent_posts": False
+            }
+        }
+        r1 = sess.post(url, json=body, headers={"Referer": "https://www.tiktok.com/tiktokstudio/content"}, timeout=8)
+        if r1.status_code == 200:
+            j1 = r1.json()
+            items = j1.get("item_list") or j1.get("itemList") or j1.get("data", {}).get("item_list") or []
+            if isinstance(items, list) and items:
+                for it in items:
+                    raw_items.append(it)
+    except Exception:
+        pass
+
+    # Cách 2: Nếu chưa có video, đọc từ thẻ __Creator_Center_Context__ trên HTML
+    if not raw_items:
+        try:
+            r2 = sess.get("https://www.tiktok.com/tiktokstudio/content", timeout=8)
+            if r2.status_code == 200:
+                m = re.search(r'id=["\']__Creator_Center_Context__["\'][^>]*>([\s\S]*?)<\/(?:script|div)>', r2.text)
+                if m:
+                    unescaped = m.group(1).replace("&quot;", '"').replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
+                    j2 = json.loads(unescaped)
+                    candidates = [
+                        (j2.get("firstBatchQueryItems") or {}).get("item_list"),
+                        (j2.get("firstBatchQueryItems") or {}).get("itemList"),
+                        j2.get("item_list"),
+                        j2.get("itemList"),
+                        j2.get("post_list"),
+                        (j2.get("data") or {}).get("firstBatchQueryItems", {}).get("item_list")
+                    ]
+                    for batch in candidates:
+                        if isinstance(batch, list) and batch:
+                            for it in batch:
+                                raw_items.append(it)
+                            break
+        except Exception:
+            pass
+
+    # Cách 3: Fallback qua Aweme API nếu có sec_uid
+    if not raw_items and sec_uid:
+        try:
+            r3 = sess.get(f"https://www.tiktok.com/aweme/v1/aweme/post/?sec_user_id={sec_uid}&count={max_count}&max_cursor=0&aid=1988", timeout=8)
+            if r3.status_code == 200:
+                j3 = r3.json()
+                aweme_list = j3.get("aweme_list") or []
+                if isinstance(aweme_list, list) and aweme_list:
+                    for it in aweme_list:
+                        raw_items.append(it)
+        except Exception:
+            pass
+
+    # Chuẩn hóa danh sách video
+    results = []
+    for it in raw_items:
+        parsed_v = parse_video_item_to_dict(it)
+        if parsed_v and parsed_v["video_id_str"] not in seen_ids:
+            seen_ids.add(parsed_v["video_id_str"])
+            results.append(parsed_v)
+
+    return results
+
+
 def fetch_account_info_from_gpm(profile_id: str, storage_path_hint: Optional[str] = None) -> Dict[str, Any]:
     """
     Tự động phát hiện và lấy thông tin tài khoản đa nền tảng (TikTok, YouTube, Facebook)
@@ -403,7 +566,14 @@ def fetch_account_info_from_gpm(profile_id: str, storage_path_hint: Optional[str
         creator_program = "ineligible" if followers < 10000 else "active"
 
         if is_logged_in and username:
-            log_event("INFO", f"✅ [GPMZeroRAM] {profile_id}: TikTok @{username} ({nickname}) - {followers:,} followers (Creator Program: {creator_program})")
+            # Tự động cào danh sách video gần nhất của kênh từ TikTok Studio (chuẩn Untitled-6)
+            videos = []
+            try:
+                videos = fetch_tiktok_studio_videos(sess, username=username, sec_uid=sec_uid)
+            except Exception as ve:
+                log_event("WARNING", f"[ZeroRAM] Lỗi cào video TikTok Studio cho {profile_id}: {ve}")
+
+            log_event("INFO", f"✅ [GPMZeroRAM] {profile_id}: TikTok @{username} ({nickname}) - {followers:,} followers ({len(videos)} videos cào được, Creator Program: {creator_program})")
             return {
                 "found": True,
                 "is_logged_in": True,
@@ -418,8 +588,9 @@ def fetch_account_info_from_gpm(profile_id: str, storage_path_hint: Optional[str
                 "followers": followers,
                 "views_7d": views_7d,
                 "creator_program": creator_program,
+                "videos": videos,
                 "source": "gpm_profile",
-                "message": f"OK: @{username} ({followers:,} followers)"
+                "message": f"OK: @{username} ({followers:,} followers, {len(videos)} videos)"
             }
 
     # ─── 2. KIỂM TRA PHIÊN YOUTUBE / GOOGLE ──────────────────────────────────

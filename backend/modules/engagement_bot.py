@@ -392,7 +392,8 @@ CRITICAL RULES:
 
             from playwright.sync_api import sync_playwright
             with sync_playwright() as p:
-                browser = p.chromium.connect_over_cdp(f"http://{remote_address}")
+                cdp_target = remote_address if remote_address.startswith("ws://") or remote_address.startswith("http://") else f"http://{remote_address}"
+                browser = p.chromium.connect_over_cdp(cdp_target)
                 ctx = browser.contexts[0] if browser.contexts else browser.new_context()
                 page = ctx.new_page()
 
@@ -583,7 +584,8 @@ CRITICAL RULES:
 
             from playwright.sync_api import sync_playwright
             with sync_playwright() as p:
-                browser = p.chromium.connect_over_cdp(f"http://{remote_address}")
+                cdp_target = remote_address if remote_address.startswith("ws://") or remote_address.startswith("http://") else f"http://{remote_address}"
+                browser = p.chromium.connect_over_cdp(cdp_target)
                 ctx = browser.contexts[0] if browser.contexts else browser.new_context()
                 page = ctx.new_page()
 

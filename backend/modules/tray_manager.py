@@ -177,15 +177,27 @@ def get_tray_image() -> Image.Image:
 
 # ─── WINDOW ACTIONS ───────────────────────────────────────────────────────────
 
+def is_user_exiting() -> bool:
+    """Kiểm tra xem người dùng có chủ động chọn Thoát ứng dụng hay không"""
+    return _is_exiting
+
+
 def show_window(icon=None, item_obj=None):
-    """Hiện lại cửa sổ dashboard và đưa lên trước"""
+    """Hiện lại cửa sổ dashboard và đưa lên trước (hoặc mở trình duyệt nếu cửa sổ WebView đã đóng)"""
     global _global_window
     if _global_window:
         try:
             _global_window.show()
             _global_window.restore()
+            return
         except Exception as e:
-            log_event("WARNING", f"[TrayManager] Lỗi hiện window: {e}")
+            log_event("WARNING", f"[TrayManager] Không thể hiện lại WebView window ({e}), mở trình duyệt dự phòng...")
+    try:
+        import webbrowser
+        from backend.config import SERVER_HOST, SERVER_PORT
+        webbrowser.open(f"http://{SERVER_HOST}:{SERVER_PORT}")
+    except Exception as e2:
+        log_event("WARNING", f"[TrayManager] Lỗi mở dashboard dự phòng: {e2}")
 
 
 def hide_to_tray():
@@ -301,12 +313,32 @@ def setup_tray(window=None) -> pystray.Icon:
     # Đăng ký sự kiện đóng cửa sổ của pywebview
     if window:
         def on_closing():
+            global _is_exiting
             if _is_exiting:
                 return True
-            if is_minimize_to_tray_enabled():
-                hide_to_tray()
-                return False  # Ngăn chặn đóng hẳn ứng dụng
+            try:
+                minimize_enabled = is_minimize_to_tray_enabled()
+            except Exception as e:
+                log_event("WARNING", f"[TrayManager] Lỗi đọc cấu hình minimize_to_tray ({e}), mặc định ẩn xuống khay.")
+                minimize_enabled = True
+
+            if minimize_enabled:
+                try:
+                    # Trì hoãn nhẹ 50ms để WinForms hoàn tất xử lý Cancel trước khi Hide()
+                    threading.Timer(0.05, hide_to_tray).start()
+                except Exception as e:
+                    log_event("WARNING", f"[TrayManager] Lỗi lên lịch hide_to_tray: {e}")
+                return False  # Luôn ngăn chặn đóng hẳn ứng dụng
+
+            _is_exiting = True
+            log_event("INFO", "🛑 Người dùng đóng cửa sổ (X) khi tùy chọn 'Thu nhỏ vào Khay' đang TẮT.")
             return True
+
+        def on_closed():
+            global _global_window
+            _global_window = None
+            if not _is_exiting:
+                log_event("WARNING", "⚠️ [WATCHDOG] Cửa sổ WebView đã đóng bất ngờ (không qua lệnh Thoát Ứng Dụng).")
 
         def on_minimized():
             if is_minimize_to_tray_enabled():
@@ -315,6 +347,7 @@ def setup_tray(window=None) -> pystray.Icon:
 
         try:
             window.events.closing += on_closing
+            window.events.closed += on_closed
             window.events.minimized += on_minimized
         except Exception as e:
             log_event("WARNING", f"[TrayManager] Không thể gán window events: {e}")

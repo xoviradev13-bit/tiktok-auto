@@ -447,6 +447,16 @@ class BackgroundScheduler:
                     cleanup_old_daily_logs(retention_days=30)
                 except Exception:
                     pass
+                try:
+                    from backend.database import get_connection
+                    m_conn = get_connection()
+                    m_cur = m_conn.cursor()
+                    m_cur.execute("DELETE FROM system_logs WHERE created_at < datetime('now', '-30 days')")
+                    m_cur.execute("DELETE FROM campaign_logs WHERE created_at < datetime('now', '-30 days')")
+                    m_conn.commit()
+                    m_conn.close()
+                except Exception:
+                    pass
                 last_cleanup_check = time.time()
             # 2. Tự động kiểm tra lịch quét chỉ số / Follower TikTok định kỳ
             try:

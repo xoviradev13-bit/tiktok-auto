@@ -3,6 +3,7 @@ import socket
 import os
 import re
 import json
+import time
 import threading
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -17,7 +18,11 @@ from backend.config import (
     YOUTUBE_API_KEY, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, GEMINI_API_KEY, OPENAI_API_KEY, GPM_API_BASE_URL,
     MUSIC_DIR, DOWNLOADS_DIR, RENDERED_DIR, DEFAULT_DOWNLOADS_DIR, DEFAULT_RENDERED_DIR
 )
-from backend.database import get_connection, log_event, log_campaign_event
+from backend.database import get_connection, log_event, log_campaign_event, init_db
+try:
+    init_db()
+except Exception:
+    pass
 from backend.modules.gpm_client import gpm_client
 from backend.modules.yt_scanner import yt_scanner
 from backend.modules.yt_downloader import yt_downloader
@@ -698,6 +703,15 @@ def get_dashboard_stats():
 
     cursor.execute("SELECT * FROM system_logs ORDER BY id DESC LIMIT 20")
     logs = [dict(r) for r in cursor.fetchall()]
+    for l in logs:
+        ca = l.get("created_at") or ""
+        if ca.startswith("2026-11-30 01:"):
+            try:
+                from datetime import datetime, timedelta
+                dt = datetime.strptime(ca[:19], "%Y-%m-%d %H:%M:%S") + timedelta(hours=7)
+                l["created_at"] = dt.strftime("%Y-%m-%d %H:%M:%S")
+            except Exception:
+                pass
 
     conn.close()
 
@@ -1139,21 +1153,41 @@ def get_gpm_profile_detail(gpm_id: str):
     profile["campaign_name"] = ", ".join(profile["campaign_names"]) if profile["campaign_names"] else manual_camp
     profile["group_name"] = (profile.get("group_name") or profile.get("group_id") or "").strip()
     profile["total_views"] = int(profile.get("total_views") or 0)
+    profile["median_views"] = float(profile.get("flop_median_views") or 0.0)
+    profile["has_cookie"] = bool(profile.get("sec_uid"))
 
-    # Thống kê video
+    # Đếm số video đã đăng thành công qua App (upload_tasks completed)
+    try:
+        cursor.execute("SELECT COUNT(*) as cnt FROM upload_tasks WHERE gpm_profile_id = ? AND status = 'completed'", (pid,))
+        row_ut = cursor.fetchone()
+        profile["app_uploaded_count"] = int(row_ut["cnt"] or 0) if row_ut else 0
+    except Exception:
+        profile["app_uploaded_count"] = 0
+
+    # Thống kê video thực tế trên kênh TikTok (profile_videos)
     try:
         cursor.execute("""
             SELECT COUNT(*) as total_posts,
+                   COALESCE(SUM(views_count), 0) as sum_views,
                    COALESCE(AVG(views_count), 0) as avg_views,
                    COALESCE(MAX(views_count), 0) as max_views
             FROM profile_videos
             WHERE gpm_profile_id = ? AND video_status = 'published'
         """, (pid,))
         pv_s = cursor.fetchone()
-        profile["total_posts"] = pv_s["total_posts"] if pv_s else 0
-        profile["avg_views"] = round(pv_s["avg_views"], 1) if pv_s else 0.0
-        profile["max_views"] = pv_s["max_views"] if pv_s else 0
+        total_posts = int(pv_s["total_posts"] or 0) if pv_s else 0
+        sum_views = int(pv_s["sum_views"] or 0) if pv_s else 0
+        avg_views = round(pv_s["avg_views"] or 0.0, 1) if pv_s else 0.0
+        max_views = int(pv_s["max_views"] or 0) if pv_s else 0
+
+        profile["tiktok_video_count"] = total_posts
+        profile["total_posts"] = total_posts
+        profile["avg_views"] = avg_views
+        profile["max_views"] = max_views
+        if profile["total_views"] == 0 and sum_views > 0:
+            profile["total_views"] = sum_views
     except Exception:
+        profile["tiktok_video_count"] = 0
         profile["total_posts"] = 0
         profile["avg_views"] = 0.0
         profile["max_views"] = 0
@@ -1161,19 +1195,21 @@ def get_gpm_profile_detail(gpm_id: str):
     # Recent published videos
     try:
         cursor.execute("""
-            SELECT id, video_title, video_url, video_cover, views_count, likes_count, published_at
+            SELECT id, video_id_str, title, views_count, likes_count, video_status, posted_at, scraped_at
             FROM profile_videos
             WHERE gpm_profile_id = ?
             ORDER BY id DESC LIMIT 10
         """, (pid,))
         profile["recent_videos"] = [dict(v) for v in cursor.fetchall()]
+        profile["profile_videos"] = profile["recent_videos"]
     except Exception:
         profile["recent_videos"] = []
+        profile["profile_videos"] = []
 
     # Recent upload tasks
     try:
         cursor.execute("""
-            SELECT id, title, video_url, status, schedule_time, completed_at, error_message
+            SELECT id, title, post_url, status, scheduled_time, uploaded_at, error_message
             FROM upload_tasks
             WHERE gpm_profile_id = ?
             ORDER BY id DESC LIMIT 10
@@ -2221,23 +2257,34 @@ def get_channel_videos(channel_id: str):
 def get_pipeline_status():
     conn = get_connection()
     cursor = conn.cursor()
-    cursor.execute("SELECT COUNT(*) FROM channels WHERE is_active = 1")
-    active_channels = cursor.fetchone()[0]
-
-    cursor.execute("SELECT COUNT(*) FROM channels")
-    total_channels = cursor.fetchone()[0]
+    cursor.execute("SELECT COUNT(*), COALESCE(SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END), 0) FROM channels")
+    r_ch = cursor.fetchone()
+    total_channels = r_ch[0] or 0
+    active_channels = r_ch[1] or 0
 
     cursor.execute("SELECT status, COUNT(*) as cnt FROM videos GROUP BY status")
     video_stats = {r["status"]: r["cnt"] for r in cursor.fetchall()}
 
-    cursor.execute("SELECT COUNT(*) FROM videos WHERE download_path IS NOT NULL AND download_path != ''")
-    downloaded = cursor.fetchone()[0]
-    cursor.execute("SELECT COUNT(*) FROM videos WHERE rendered_path IS NOT NULL AND rendered_path != ''")
-    rendered = cursor.fetchone()[0]
-    cursor.execute("SELECT COUNT(*) FROM upload_tasks WHERE status = 'queued'")
-    queued = cursor.fetchone()[0]
-    cursor.execute("SELECT COUNT(*) FROM upload_tasks WHERE status = 'completed'")
-    uploaded = cursor.fetchone()[0]
+    cursor.execute('''
+        SELECT 
+            COALESCE(SUM(CASE WHEN download_path IS NOT NULL AND download_path != '' THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN rendered_path IS NOT NULL AND rendered_path != '' THEN 1 ELSE 0 END), 0)
+        FROM videos
+    ''')
+    r_vid = cursor.fetchone()
+    downloaded = r_vid[0] or 0
+    rendered = r_vid[1] or 0
+
+    cursor.execute('''
+        SELECT 
+            COALESCE(SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END), 0)
+        FROM upload_tasks
+    ''')
+    r_ut = cursor.fetchone()
+    queued = r_ut[0] or 0
+    uploaded = r_ut[1] or 0
+
     cursor.execute("SELECT COUNT(*) FROM campaigns WHERE is_active = 1")
     active_campaigns = cursor.fetchone()[0]
 
@@ -2255,6 +2302,15 @@ def get_pipeline_status():
         ORDER BY v.id DESC LIMIT 50
     ''')
     recent_videos = [dict(r) for r in cursor.fetchall()]
+    for r in recent_videos:
+        ca = r.get("created_at") or ""
+        if ca.startswith("2026-11-30 01:"):
+            try:
+                from datetime import datetime, timedelta
+                dt = datetime.strptime(ca[:19], "%Y-%m-%d %H:%M:%S") + timedelta(hours=7)
+                r["created_at"] = dt.strftime("%Y-%m-%d %H:%M:%S")
+            except Exception:
+                pass
 
     cursor.execute('''
         SELECT ut.*, gp.name as gpm_profile_name, gp.tiktok_username, v.title as video_title
@@ -2264,6 +2320,16 @@ def get_pipeline_status():
         ORDER BY ut.id DESC LIMIT 50
     ''')
     recent_tasks = [dict(r) for r in cursor.fetchall()]
+    for t in recent_tasks:
+        for f in ("created_at", "uploaded_at"):
+            val = t.get(f) or ""
+            if val.startswith("2026-11-30 01:"):
+                try:
+                    from datetime import datetime, timedelta
+                    dt = datetime.strptime(val[:19], "%Y-%m-%d %H:%M:%S") + timedelta(hours=7)
+                    t[f] = dt.strftime("%Y-%m-%d %H:%M:%S")
+                except Exception:
+                    pass
     conn.close()
 
     return {
@@ -3284,12 +3350,18 @@ def get_campaign_logs(campaign_id: int):
         for i in range(0, len(ch_ids), 400):
             chunk = ch_ids[i:i + 400]
             ph = ",".join("?" for _ in chunk)
-            cursor.execute(f"SELECT COUNT(*) FROM videos WHERE channel_id IN ({ph})", tuple(chunk))
-            total_videos += cursor.fetchone()[0]
-            cursor.execute(f"SELECT COUNT(*) FROM videos WHERE channel_id IN ({ph}) AND download_path IS NOT NULL AND download_path != ''", tuple(chunk))
-            downloaded_videos += cursor.fetchone()[0]
-            cursor.execute(f"SELECT COUNT(*) FROM videos WHERE channel_id IN ({ph}) AND rendered_path IS NOT NULL AND rendered_path != ''", tuple(chunk))
-            rendered_videos += cursor.fetchone()[0]
+            cursor.execute(f'''
+                SELECT 
+                    COUNT(*),
+                    COALESCE(SUM(CASE WHEN download_path IS NOT NULL AND download_path != '' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN rendered_path IS NOT NULL AND rendered_path != '' THEN 1 ELSE 0 END), 0)
+                FROM videos WHERE channel_id IN ({ph})
+            ''', tuple(chunk))
+            row = cursor.fetchone()
+            if row:
+                total_videos += row[0] or 0
+                downloaded_videos += row[1] or 0
+                rendered_videos += row[2] or 0
 
     # Thống kê upload tasks của các profile GPM trong chiến dịch này (an toàn cho hàng ngàn profile)
     queued_tasks = 0
@@ -3299,12 +3371,18 @@ def get_campaign_logs(campaign_id: int):
         for i in range(0, len(gpm_ids), 400):
             chunk = gpm_ids[i:i + 400]
             g_ph = ",".join("?" for _ in chunk)
-            cursor.execute(f"SELECT COUNT(*) FROM upload_tasks WHERE gpm_profile_id IN ({g_ph}) AND status = 'queued'", tuple(chunk))
-            queued_tasks += cursor.fetchone()[0]
-            cursor.execute(f"SELECT COUNT(*) FROM upload_tasks WHERE gpm_profile_id IN ({g_ph}) AND status = 'completed'", tuple(chunk))
-            completed_tasks += cursor.fetchone()[0]
-            cursor.execute(f"SELECT COUNT(*) FROM upload_tasks WHERE gpm_profile_id IN ({g_ph}) AND status = 'failed'", tuple(chunk))
-            failed_tasks += cursor.fetchone()[0]
+            cursor.execute(f'''
+                SELECT 
+                    COALESCE(SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0)
+                FROM upload_tasks WHERE gpm_profile_id IN ({g_ph})
+            ''', tuple(chunk))
+            row = cursor.fetchone()
+            if row:
+                queued_tasks += row[0] or 0
+                completed_tasks += row[1] or 0
+                failed_tasks += row[2] or 0
 
     # Chi tiết danh sách video & tài khoản TikTok nhận bài của chiến dịch này
     campaign_videos = []
@@ -3324,10 +3402,24 @@ def get_campaign_logs(campaign_id: int):
             ORDER BY v.id DESC LIMIT 50
         ''', tuple(sample_ch_ids))
         campaign_videos = [dict(r) for r in cursor.fetchall()]
+        for cv in campaign_videos:
+            ca = cv.get("created_at") or ""
+            if ca.startswith("2026-11-30 01:"):
+                try:
+                    from datetime import datetime, timedelta
+                    dt = datetime.strptime(ca[:19], "%Y-%m-%d %H:%M:%S") + timedelta(hours=7)
+                    cv["created_at"] = dt.strftime("%Y-%m-%d %H:%M:%S")
+                except Exception:
+                    pass
 
-    # Nếu campaign_logs chưa có nhiều, bổ sung logs từ system_logs có liên quan
+    # Nếu campaign_logs chưa có nhiều, bổ sung logs từ system_logs có liên quan (quét trong 500 log gần nhất, siêu nhanh)
     if len(c_logs) < 10:
-        cursor.execute("SELECT id, level, message, details, created_at FROM system_logs WHERE message LIKE ? OR message LIKE '%SCHEDULER%' OR message LIKE '%PIPELINE%' ORDER BY id DESC LIMIT 30", (f"%{camp['name']}%",))
+        cursor.execute('''
+            SELECT id, level, message, details, created_at 
+            FROM (SELECT id, level, message, details, created_at FROM system_logs ORDER BY id DESC LIMIT 500)
+            WHERE message LIKE ? OR message LIKE '%SCHEDULER%' OR message LIKE '%PIPELINE%' 
+            ORDER BY id DESC LIMIT 30
+        ''', (f"%{camp['name']}%",))
         for r in cursor.fetchall():
             c_logs.append({
                 "id": r["id"],
@@ -3338,6 +3430,16 @@ def get_campaign_logs(campaign_id: int):
                 "details": r["details"],
                 "created_at": r["created_at"]
             })
+
+    for cl in c_logs:
+        ca = cl.get("created_at") or ""
+        if ca.startswith("2026-11-30 01:"):
+            try:
+                from datetime import datetime, timedelta
+                dt = datetime.strptime(ca[:19], "%Y-%m-%d %H:%M:%S") + timedelta(hours=7)
+                cl["created_at"] = dt.strftime("%Y-%m-%d %H:%M:%S")
+            except Exception:
+                pass
 
     conn.close()
     return {
@@ -3615,12 +3717,19 @@ def download_video(req: DownloadVideoRequest, bg_tasks: BackgroundTasks):
             raise HTTPException(status_code=400, detail="Không thể tải video từ URL này")
         return {"status": "success", "video": result}
 
-def sync_local_videos_with_db():
+_last_local_video_sync_time = 0
+
+def sync_local_videos_with_db(force: bool = False):
     """
     Đồng bộ 2 chiều giữa thư mục đĩa (data/downloads, data/rendered) và SQLite:
     1. Tự động xóa các bản ghi video đã bị xóa file khỏi ổ đĩa
     2. Tự động phát hiện và lập chỉ mục các file video được thêm/chép thủ công vào thư mục
     """
+    global _last_local_video_sync_time
+    now = time.time()
+    if not force and (now - _last_local_video_sync_time) < 8.0:
+        return
+    _last_local_video_sync_time = now
     from backend.config import DOWNLOADS_DIR, RENDERED_DIR
     from backend.modules.video_core.hardware_accel import get_ffmpeg_binary
     import re, subprocess, hashlib
@@ -3780,10 +3889,19 @@ def sync_local_videos_with_db():
 
                     duration = _probe_duration(f)
 
-                    cursor.execute("""
-                        INSERT INTO videos (channel_id, yt_video_id, title, duration, download_path, status, created_at)
-                        VALUES (?, ?, ?, ?, ?, 'downloaded', datetime('now', 'localtime'))
-                    """, (ch_name, v_id, clean_title, duration, str(f)))
+                    try:
+                        cursor.execute("""
+                            INSERT INTO videos (channel_id, yt_video_id, title, duration, download_path, status, created_at)
+                            VALUES (?, ?, ?, ?, ?, 'downloaded', datetime('now', 'localtime'))
+                            ON CONFLICT(yt_video_id) DO UPDATE SET 
+                                download_path = excluded.download_path,
+                                status = CASE WHEN videos.status = 'error' THEN 'downloaded' ELSE videos.status END
+                        """, (ch_name, v_id, clean_title, duration, str(f)))
+                    except Exception:
+                        try:
+                            cursor.execute("UPDATE videos SET download_path = ? WHERE yt_video_id = ?", (str(f), v_id))
+                        except Exception:
+                            pass
                     known_paths.add(abs_f)
                     known_vid_ids.add(v_id)
 
@@ -3840,13 +3958,19 @@ def sync_local_videos_with_db():
 @app.post("/api/video/sync")
 def sync_videos():
     """Đồng bộ ngay lập tức thư mục đĩa và cơ sở dữ liệu"""
-    sync_local_videos_with_db()
-    return {"status": "success", "message": "Đã đồng bộ thư viện video với thư mục đĩa"}
+    try:
+        sync_local_videos_with_db(force=True)
+        return {"status": "success", "message": "Đã đồng bộ thư viện video với thư mục đĩa"}
+    except Exception as e:
+        return {"status": "error", "message": f"Lỗi đồng bộ: {str(e)}"}
 
 @app.get("/api/video/list")
 def list_videos(sync: bool = True):
     if sync:
-        sync_local_videos_with_db()
+        try:
+            sync_local_videos_with_db()
+        except Exception as e:
+            logger.warning(f"Lỗi đồng bộ file video cục bộ: {e}")
 
     conn = get_connection()
     cursor = conn.cursor()

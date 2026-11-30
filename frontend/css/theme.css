@@ -160,6 +160,55 @@ body.light-mode .btn-outline:hover {
     color: #0f172a !important;
 }
 
+/* ── Export CSV Buttons (Light Mode: sharp high-contrast hover, never white text) ── */
+body.light-mode .btn-export-csv,
+body.light-mode button.btn-export-csv,
+body.light-mode a.btn-export-csv {
+    background: #f8fafc !important;
+    border: 1px solid #cbd5e1 !important;
+    color: #0284c7 !important;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04) !important;
+}
+
+body.light-mode .btn-export-csv i,
+body.light-mode button.btn-export-csv i,
+body.light-mode a.btn-export-csv i {
+    color: #0284c7 !important;
+    transition: color 0.2s ease;
+}
+
+body.light-mode .btn-export-csv:hover,
+body.light-mode button.btn-export-csv:hover,
+body.light-mode a.btn-export-csv:hover,
+body.light-mode button[onclick*="Csv"]:hover,
+body.light-mode button[onclick*="CSV"]:hover,
+body.light-mode .btn[onclick*="Csv"]:hover,
+body.light-mode .btn[onclick*="CSV"]:hover {
+    background: #e0f2fe !important;
+    border-color: #0284c7 !important;
+    color: #0369a1 !important;
+    box-shadow: 0 2px 8px rgba(2, 132, 199, 0.22) !important;
+    transform: translateY(-1px) !important;
+}
+
+body.light-mode .btn-export-csv:hover i,
+body.light-mode button.btn-export-csv:hover i,
+body.light-mode a.btn-export-csv:hover i,
+body.light-mode button[onclick*="Csv"]:hover i,
+body.light-mode button[onclick*="CSV"]:hover i,
+body.light-mode .btn[onclick*="Csv"]:hover i,
+body.light-mode .btn[onclick*="CSV"]:hover i {
+    color: #0369a1 !important;
+}
+
+body.light-mode .btn-export-csv:active,
+body.light-mode button.btn-export-csv:active,
+body.light-mode button[onclick*="Csv"]:active,
+body.light-mode .btn[onclick*="Csv"]:active {
+    transform: translateY(0) !important;
+    background: #bae6fd !important;
+}
+
 /* ── Panels, Cards & Stepper (Light Mode) ── */
 body.light-mode .glass-panel {
     background: #ffffff !important;
@@ -467,6 +516,18 @@ body.light-mode .data-table td:last-child:not([colspan]) {
     color: #334155 !important;
     border-color: #f1f5f9 !important;
     box-shadow: none !important;
+}
+
+/* Interactive Profile Name Link & Hover Effect (Light Mode) */
+body.light-mode .profile-name-link {
+    color: #0f172a !important;
+}
+
+body.light-mode .profile-name-link:hover {
+    color: #0284c7 !important;
+    background: rgba(2, 132, 199, 0.12) !important;
+    border-color: rgba(2, 132, 199, 0.35) !important;
+    box-shadow: 0 2px 8px rgba(2, 132, 199, 0.16) !important;
 }
 
 /* Row Hover - All cells including Sticky First & Last Cells (Fix for Image 7) */

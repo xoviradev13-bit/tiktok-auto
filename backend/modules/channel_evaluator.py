@@ -10,6 +10,8 @@ import json
 from typing import Dict, Any, List, Optional
 from backend.database import get_connection, log_event
 
+VN_TZ = timezone(timedelta(hours=7))
+
 CFG = {
     "MIN_AGE_HOURS": 24,         # Grace period: chỉ xét clip >= 24h tuổi
     "WINDOW_HOURS": 72,          # Cửa sổ thời gian phân tích: 72h sau grace period
@@ -19,33 +21,39 @@ CFG = {
     "TIER1_V": 300,              # Ngưỡng kẹt trần Tier 1
     "BREAKOUT_V": 1000,          # Ngưỡng clip bứt phá (Breakout)
     "GOOD_MAX_ZERO_RATIO": 0.34, # Tỷ lệ clip 0-view trong window phải dưới 34% để đạt "good"
+    "MAX_LOOKBACK_DAYS": 14,     # Chỉ xét clip trong vòng 14 ngày gần nhất
     "MAX_DATA_STALENESS_HOURS": 48 # Cảnh báo nếu dữ liệu quét đã quá 48h
 }
 
 VALID_FLOP_STATUSES = {"0_view", "200_view", "good", "unstable", "new"}
 
 def _dt(x) -> datetime:
-    """Chuyển đổi chuỗi ISO hoặc datetime naive sang UTC timezone-aware datetime."""
+    """Chuyển đổi chuỗi ISO, SQLite datetime hoặc timestamp sang GMT+7 timezone-aware datetime."""
     if isinstance(x, str):
-        # Hỗ trợ ISO string có hoặc không có Z / microsecond / khoảng trắng
         cleaned = x.replace("Z", "+00:00").replace(" ", "T")
         try:
-            x = datetime.fromisoformat(cleaned)
+            d = datetime.fromisoformat(cleaned)
+            return d.astimezone(VN_TZ) if d.tzinfo else d.replace(tzinfo=VN_TZ)
         except Exception:
-            # Fallback nếu định dạng sqlite YYYY-MM-DD HH:MM:SS
             try:
-                x = datetime.strptime(x[:19], "%Y-%m-%d %H:%M:%S")
+                d = datetime.strptime(x[:19], "%Y-%m-%d %H:%M:%S")
+                return d.replace(tzinfo=VN_TZ)
             except Exception:
-                x = datetime.now(timezone.utc)
+                return datetime.now(VN_TZ)
     if isinstance(x, (int, float)):
-        x = datetime.fromtimestamp(x, tz=timezone.utc)
-    return x if getattr(x, "tzinfo", None) else x.replace(tzinfo=timezone.utc)
+        # Nếu là ms (> 1e11), chia 1000
+        ts = x / 1000.0 if x > 1e11 else float(x)
+        return datetime.fromtimestamp(ts, tz=VN_TZ)
+    if isinstance(x, datetime):
+        return x.astimezone(VN_TZ) if x.tzinfo else x.replace(tzinfo=VN_TZ)
+    return datetime.now(VN_TZ)
 
 
 def evaluate_channel_performance(
     videos: List[Dict[str, Any]],
     previous_flop: str = "",
     lifetime_avg: float = 0.0,
+    profile_created_at: Optional[Any] = None,
     now: Optional[datetime] = None,
     cfg: Optional[Dict[str, Any]] = None
 ) -> Dict[str, Any]:
@@ -54,11 +62,24 @@ def evaluate_channel_performance(
     - videos: danh sách dict [{"views": int, "posted_at": str|datetime, "status": str}]
     - previous_flop: trạng thái flop hiện tại (phục vụ Hysteresis)
     - lifetime_avg: view trung bình trọn đời của kênh
+    - profile_created_at: mốc thời gian import profile vào tool (loại bỏ clip cũ trước đó)
     """
     cfg = cfg or CFG
-    now = now or datetime.now(timezone.utc)
+    now = now or datetime.now(VN_TZ)
+    if not now.tzinfo:
+        now = now.replace(tzinfo=VN_TZ)
 
-    # 1. Chỉ nhận video hợp lệ (status == 'published')
+    # Chuyển đổi profile_created_at sang datetime GMT+7 (cho phép dung sai 5 phút)
+    p_created_dt = None
+    if profile_created_at:
+        try:
+            p_created_dt = _dt(profile_created_at) - timedelta(minutes=5)
+        except Exception:
+            p_created_dt = None
+
+    max_lookback_hours = cfg.get("MAX_LOOKBACK_DAYS", 14) * 24.0
+
+    # 1. Chỉ nhận video hợp lệ (status == 'published') và thỏa mãn bộ lọc thời gian
     pub = []
     for v in videos:
         # Loại bỏ các clip under_review, restricted, removed, private
@@ -66,9 +87,17 @@ def evaluate_channel_performance(
             continue
         try:
             t = _dt(v["posted_at"])
+            # Bỏ qua clip đăng trước khi profile được nhập vào ClipFlow
+            if p_created_dt and t < p_created_dt:
+                continue
+
             age_h = (now - t).total_seconds() / 3600.0
+            # Bỏ qua clip cũ hơn MAX_LOOKBACK_DAYS (ví dụ quá 14 ngày)
+            if age_h > max_lookback_hours:
+                continue
+
             pub.append({
-                "views": int(v.get("views", 0)),
+                "views": int(v.get("views") if v.get("views") is not None else v.get("views_count", 0)),
                 "t": t,
                 "age_h": age_h
             })
@@ -150,25 +179,33 @@ def evaluate_channel_performance(
 def upsert_profile_videos(gpm_profile_id: int, videos: List[Dict[str, Any]]) -> int:
     """
     Ghi / Cập nhật danh sách video của một profile vào bảng profile_videos (Idempotent Upsert).
-    videos: [{"id": str, "title": str, "views": int, "likes": int, "status": str, "posted_at": str}]
+    Tự động chuẩn hóa thời gian đăng sang giờ Việt Nam (GMT+7) YYYY-MM-DD HH:MM:SS.
     """
     if not videos or not gpm_profile_id:
         return 0
 
     conn = get_connection()
     cursor = conn.cursor()
-    now_iso = datetime.now(timezone.utc).isoformat()
+    now_vn = datetime.now(VN_TZ).strftime("%Y-%m-%d %H:%M:%S")
     count = 0
 
     for v in videos:
-        v_id = str(v.get("id") or v.get("video_id") or "").strip()
+        v_id = str(v.get("id") or v.get("video_id") or v.get("video_id_str") or v.get("item_id") or "").strip()
         if not v_id:
             continue
-        title = v.get("title") or "No title"
-        views = int(v.get("views") or v.get("play_count") or 0)
-        likes = int(v.get("likes") or v.get("like_count") or v.get("digg_count") or 0)
-        status = v.get("status") or "published"
-        posted_at = v.get("posted_at") or v.get("post_time") or v.get("created_at") or now_iso
+        title = v.get("title") or v.get("desc") or "No title"
+        views = int(v.get("views") or v.get("play_count") or v.get("playCount") or 0)
+        likes = int(v.get("likes") or v.get("like_count") or v.get("digg_count") or v.get("diggCount") or 0)
+        status = v.get("status") or v.get("video_status") or "published"
+        
+        raw_posted = v.get("posted_at") or v.get("post_time") or v.get("create_time") or v.get("createTime") or v.get("publish_date_unix_time")
+        if raw_posted:
+            try:
+                posted_at = _dt(raw_posted).strftime("%Y-%m-%d %H:%M:%S")
+            except Exception:
+                posted_at = now_vn
+        else:
+            posted_at = now_vn
 
         cursor.execute("""
             INSERT INTO profile_videos (
@@ -179,7 +216,7 @@ def upsert_profile_videos(gpm_profile_id: int, videos: List[Dict[str, Any]]) -> 
                 likes_count = excluded.likes_count,
                 video_status = excluded.video_status,
                 scraped_at = excluded.scraped_at
-        """, (gpm_profile_id, v_id, title, views, likes, status, posted_at, now_iso))
+        """, (gpm_profile_id, v_id, title, views, likes, status, posted_at, now_vn))
         count += 1
 
     conn.commit()
@@ -195,9 +232,9 @@ def recalculate_profile_flop(gpm_profile_id: int, now: Optional[datetime] = None
     conn = get_connection()
     cursor = conn.cursor()
 
-    # 1. Lấy thông tin hiện tại của profile
+    # 1. Lấy thông tin hiện tại của profile (kèm created_at để loại bỏ clip cũ)
     cursor.execute("""
-        SELECT id, gpm_id, name, flop_status, flop_since, consecutive_0_count, total_views
+        SELECT id, gpm_id, name, flop_status, flop_since, consecutive_0_count, total_views, created_at
         FROM gpm_profiles WHERE id = ?
     """, (gpm_profile_id,))
     prof = cursor.fetchone()
@@ -235,7 +272,10 @@ def recalculate_profile_flop(gpm_profile_id: int, now: Optional[datetime] = None
         videos = [dict(r) for r in cursor.fetchall()]
 
     # 3. Kiểm tra tính tươi mới của dữ liệu (Staleness Check)
-    now = now or datetime.now(timezone.utc)
+    now = now or datetime.now(VN_TZ)
+    if not now.tzinfo:
+        now = now.replace(tzinfo=VN_TZ)
+
     is_stale = False
     if latest_scraped_at:
         try:
@@ -249,11 +289,12 @@ def recalculate_profile_flop(gpm_profile_id: int, now: Optional[datetime] = None
     lifetime_views = [int(v.get("views", 0)) for v in videos]
     lifetime_avg = statistics.mean(lifetime_views) if lifetime_views else 0.0
 
-    # 5. Đánh giá qua Pure Function
+    # 5. Đánh giá qua Pure Function với profile_created_at
     eval_res = evaluate_channel_performance(
         videos=videos,
         previous_flop=curr_flop,
         lifetime_avg=lifetime_avg,
+        profile_created_at=prof["created_at"],
         now=now,
         cfg=CFG
     )
