@@ -7,12 +7,9 @@ echo   CLIPFLOW & AI VIDEO ENGINE - BUILD PIPELINE
 echo ========================================================
 echo.
 
-REM 0. PyArmor Obfuscation (Mã hóa chống decompile)
-echo [0/3] Dang ma hoa cac module bao mat bang PyArmor...
-python obfuscate_core.py
-if %errorlevel% neq 0 (
-    echo [CANH BAO] Qua trinh ma hoa PyArmor gap su co, tiep tuc voi PyInstaller goc...
-)
+REM 0. PyArmor Obfuscation (Tam thoi loai bo de test do PyArmor Trial gioi han thoi gian)
+echo [0/3] Tam thoi dong goi PyInstaller thuan (Bypass PyArmor Trial)...
+if exist dist_obf rmdir /s /q dist_obf
 
 REM 1. PyInstaller Build
 echo [1/3] Dang dong goi Executable voi PyInstaller...

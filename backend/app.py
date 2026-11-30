@@ -684,6 +684,15 @@ def get_system_active_issues():
         "issues": issues
     }
 
+@app.get("/api/health")
+def get_health():
+    """Endpoint siêu nhẹ kiểm tra tính khả dụng của ClipFlow Backend (chống block instance check)"""
+    return {
+        "status": "ok",
+        "app": "ClipFlow",
+        "timestamp": time.time()
+    }
+
 @app.get("/api/dashboard/stats")
 def get_dashboard_stats():
     conn = get_connection()

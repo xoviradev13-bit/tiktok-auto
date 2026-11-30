@@ -54,6 +54,47 @@ def kill_process_on_port(port: int):
     except Exception:
         pass
 
+def is_clipflow_alive(timeout: float = 2.5) -> bool:
+    """Kiểm tra máy chủ ClipFlow có đang hoạt động bình thường trên cổng chỉ định hay không."""
+    import urllib.request
+    urls = [
+        f"http://{SERVER_HOST}:{SERVER_PORT}/api/health",
+        f"http://127.0.0.1:{SERVER_PORT}/api/health",
+        f"http://localhost:{SERVER_PORT}/api/health"
+    ]
+    for url in urls:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "ClipFlow-HealthCheck"})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if resp.status < 500:
+                    return True
+        except Exception:
+            pass
+    return False
+
+def prevent_windows_sleep():
+    """
+    Ngăn chặn Windows đưa tiến trình vào trạng thái treo (App Suspension)
+    hoặc máy tính tự động rơi vào chế độ ngủ (Sleep/Standby) khi không có người dùng thao tác.
+    Đảm bảo bộ lập lịch Auto-Pilot và tác vụ quét video/đăng bài chạy xuyên suốt 24/7.
+    """
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        # ES_CONTINUOUS (0x80000000) | ES_SYSTEM_REQUIRED (0x00000001) | ES_AWAYMODE_REQUIRED (0x00000040)
+        ES_CONTINUOUS = 0x80000000
+        ES_SYSTEM_REQUIRED = 0x00000001
+        ES_AWAYMODE_REQUIRED = 0x00000040
+        flags = ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_AWAYMODE_REQUIRED
+        ret = ctypes.windll.kernel32.SetThreadExecutionState(flags)
+        if ret == 0:
+            # Fallback nếu AwayMode không khả dụng trên một số phiên bản Windows Desktop
+            ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)
+        logger.info("[POWER] Đã kích hoạt chế độ chống Windows Sleep & Idle App Suspension (24/7).")
+    except Exception as e:
+        logger.warning(f"[POWER] Không thể thiết lập SetThreadExecutionState: {e}")
+
 def start_server():
     """Khởi động máy chủ FastAPI Local"""
     try:
@@ -92,6 +133,12 @@ def install_crash_and_exit_hooks():
 
     def _on_process_exit():
         try:
+            if sys.platform == "win32":
+                import ctypes
+                ctypes.windll.kernel32.SetThreadExecutionState(0x80000000)  # ES_CONTINUOUS
+        except Exception:
+            pass
+        try:
             from backend.modules.tray_manager import is_user_exiting
             user_exit = is_user_exiting()
         except Exception:
@@ -107,6 +154,40 @@ def install_crash_and_exit_hooks():
     if hasattr(threading, "excepthook"):
         threading.excepthook = _thread_excepthook
     atexit.register(_on_process_exit)
+
+    # Đăng ký C-level Exit Handler với Windows (SetConsoleCtrlHandler)
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            CTRL_NAMES = {
+                0: "CTRL_C_EVENT (Tín hiệu bàn phím Ctrl+C)",
+                1: "CTRL_BREAK_EVENT (Tín hiệu Ctrl+Break)",
+                2: "CTRL_CLOSE_EVENT (Cửa sổ đóng hoặc nhận lệnh tắt process)",
+                5: "CTRL_LOGOFF_EVENT (Tài khoản Windows đăng xuất)",
+                6: "CTRL_SHUTDOWN_EVENT (Windows đang tắt máy)",
+            }
+            PHANDLER = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
+            def _win_ctrl_handler(ctrl_type):
+                evt_name = CTRL_NAMES.get(ctrl_type, f"CTRL_EVENT_{ctrl_type}")
+                msg = f"🛑 [WINDOWS C-SIGNAL] Tiến trình nhận tín hiệu tắt từ hệ điều hành: {evt_name} (mã: {ctrl_type})"
+                logger.critical(msg)
+                try:
+                    log_event("CRITICAL", msg)
+                except Exception:
+                    pass
+                for h in getattr(logger, "handlers", []):
+                    try:
+                        h.flush()
+                    except Exception:
+                        pass
+                return False  # Cho phép Windows tiến hành tắt process chuẩn
+
+            globals()["_win_ctrl_handler_ref"] = PHANDLER(_win_ctrl_handler)
+            ctypes.windll.kernel32.SetConsoleCtrlHandler(globals()["_win_ctrl_handler_ref"], True)
+            logger.info("[INIT] Đã kích hoạt C-level Exit Handler (SetConsoleCtrlHandler).")
+        except Exception as e:
+            logger.warning(f"[INIT] Không thể kích hoạt SetConsoleCtrlHandler: {e}")
 
 def apply_native_window_icon(window_title: str):
     """Gán icon thương hiệu ClipFlow vào thanh tiêu đề Native Window (thay thế icon Python)"""
@@ -173,9 +254,10 @@ def acquire_single_instance_lock() -> bool:
     """
     Đảm bảo chỉ có DUY NHẤT 1 instance ClipFlow chạy cùng lúc trên Windows.
     - Nếu đã có cửa sổ Desktop App đang mở: đưa cửa sổ lên trước và kích hoạt.
-    - Nếu phát hiện tiến trình ngầm cũ không có cửa sổ Desktop (hoặc port bị giữ):
-      tự động giải phóng tiến trình cũ để cửa sổ Desktop App mới mở lên cho người dùng,
-      tuyệt đối KHÔNG mở tràn sang trình duyệt web.
+    - Nếu tiến trình cũ đang chạy ngầm trong System Tray hoặc chạy nền:
+      Kích hoạt cửa sổ lên màn hình hoặc mở trình duyệt hiển thị Dashboard,
+      sau đó bản mới tự động thoát êm dịu (sys.exit(0)).
+    - TUYỆT ĐỐI KHÔNG DÙNG taskkill /F tự tiện để bảo vệ an toàn các tác vụ upload video đang chạy ngầm.
     """
     if sys.platform != "win32":
         return True
@@ -187,29 +269,38 @@ def acquire_single_instance_lock() -> bool:
     if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
         hwnd = find_app_window()
         if hwnd:
-            print("[INSTANCE] Cửa sổ Desktop App đã mở sẵn. Đang đưa lên màn hình...")
+            print("[INSTANCE] Cửa sổ Desktop App đã mở sẵn. Đang kích hoạt hiển thị lên màn hình...")
             user32.ShowWindow(hwnd, 9)  # SW_RESTORE
             user32.ShowWindow(hwnd, 5)  # SW_SHOW
             user32.SetForegroundWindow(hwnd)
             return False
-        else:
-            # Kiểm tra xem backend FastAPI có đang chạy ngầm bình thường không (ví dụ chế độ headless/fallback)
-            import urllib.request
-            try:
-                req = urllib.request.Request(f"http://{SERVER_HOST}:{SERVER_PORT}/api/dashboard/stats", headers={"User-Agent": "ClipFlow-InstanceCheck"})
-                with urllib.request.urlopen(req, timeout=1.5) as resp:
-                    if resp.status < 500:
-                        print("[INSTANCE] ClipFlow đang chạy ngầm ổn định. Đang mở giao diện trên trình duyệt...")
-                        webbrowser.open(f"http://{SERVER_HOST}:{SERVER_PORT}")
-                        return False
-            except Exception:
-                pass
-            print("[INSTANCE] Phát hiện tiến trình cũ bị treo không phản hồi. Đang giải phóng để mở Desktop App...")
-            logger.warning("[INSTANCE] Giải phóng tiến trình cũ không phản hồi trên cổng %s", SERVER_PORT)
-            kernel32.CloseHandle(handle)
-            kill_process_on_port(SERVER_PORT)
-            time.sleep(0.6)
-            handle = kernel32.CreateMutexW(None, False, mutex_name)
+
+        # Cửa sổ không hiển thị trên màn hình: Kiểm tra xem backend ClipFlow có đang chạy ngầm không
+        if is_clipflow_alive(timeout=3.0):
+            print("[INSTANCE] ClipFlow đang chạy ngầm ổn định trong System Tray. Đang mở Bảng Điều Khiển...")
+            webbrowser.open(f"http://{SERVER_HOST}:{SERVER_PORT}")
+            return False
+
+        # Thử lại lần 2 sau 1 giây (phòng trường hợp server đang bận commit database / đóng browser)
+        time.sleep(1.0)
+        if is_clipflow_alive(timeout=3.0):
+            print("[INSTANCE] ClipFlow đang chạy ngầm ổn định trong System Tray. Đang mở Bảng Điều Khiển...")
+            webbrowser.open(f"http://{SERVER_HOST}:{SERVER_PORT}")
+            return False
+
+        # Nếu Mutex còn nhưng cổng trống hoàn toàn -> có thể phiên trước bị tắt đột ngột, an toàn để chạy tiếp
+        if not is_port_in_use(SERVER_PORT, SERVER_HOST):
+            print("[INSTANCE] Cổng máy chủ trống. Tiến hành tiếp tục khởi chạy...")
+            globals()["_single_instance_mutex"] = handle
+            return True
+
+        # Cổng bị chiếm nhưng không phải ClipFlow API và không phản hồi sau 2 lần thử -> giải phóng cổng kẹt
+        print(f"[INSTANCE] Cổng {SERVER_PORT} đang bị tiến trình khác chiếm giữ không phản hồi. Đang giải phóng...")
+        logger.warning("[INSTANCE] Giải phóng cổng %s bị chiếm giữ không phản hồi", SERVER_PORT)
+        kernel32.CloseHandle(handle)
+        kill_process_on_port(SERVER_PORT)
+        time.sleep(0.8)
+        handle = kernel32.CreateMutexW(None, False, mutex_name)
 
     globals()["_single_instance_mutex"] = handle
     return True
@@ -217,14 +308,20 @@ def acquire_single_instance_lock() -> bool:
 if __name__ == "__main__":
     if not acquire_single_instance_lock():
         sys.exit(0)
+    prevent_windows_sleep()
     init_db()
     install_crash_and_exit_hooks()
     log_event("INFO", "Khởi động ứng dụng Desktop ClipFlow...")
 
-    # Giải phóng port nếu bị kẹt từ phiên trước
+    # Giải phóng port nếu bị kẹt từ phiên trước bởi tiến trình lạ
     if is_port_in_use(SERVER_PORT, SERVER_HOST):
-        print(f"[PORT] Cổng {SERVER_PORT} đang bận, đang tự động giải phóng...")
-        kill_process_on_port(SERVER_PORT)
+        if is_clipflow_alive(timeout=1.5):
+            print("[PORT] ClipFlow backend đã đang chạy trên cổng này. Đang mở giao diện...")
+            webbrowser.open(f"http://{SERVER_HOST}:{SERVER_PORT}")
+            sys.exit(0)
+        else:
+            print(f"[PORT] Cổng {SERVER_PORT} đang bận bởi tiến trình không phản hồi, đang tự động giải phóng...")
+            kill_process_on_port(SERVER_PORT)
 
     # Khởi động bộ lập lịch chạy ngầm theo cấu hình đã lưu
     from backend.scheduler import scheduler

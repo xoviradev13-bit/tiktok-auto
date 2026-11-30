@@ -7,7 +7,7 @@ block_cipher = None
 
 a = Analysis(
     ['main.py'],
-    pathex=['.', 'dist_obf'],
+    pathex=['.'],
     binaries=[],
     datas=[
         ('frontend', 'frontend'),
@@ -82,7 +82,6 @@ a = Analysis(
         'backend.modules.proton_vpn_controller',
         'backend.modules.session_reader',
         'backend.modules.wireproxy_manager',
-        'pyarmor_runtime_000000',
     ],
     hookspath=[],
     hooksconfig={},
@@ -94,9 +93,10 @@ a = Analysis(
     noarchive=False,
 )
 
-# --- PYARMOR OBFUSCATION INTEGRATION (ANTI-REVERSE ENGINEERING) ---
+# --- PYARMOR OBFUSCATION INTEGRATION (ANTI-REVERSE ENGINEERING - Chỉ kích hoạt khi có license xịn) ---
+ENABLE_PYARMOR = os.environ.get("ENABLE_PYARMOR", "0") == "1"
 obf_dir = os.path.abspath('dist_obf')
-if os.path.exists(obf_dir):
+if ENABLE_PYARMOR and os.path.exists(obf_dir):
     print(">>> [PyArmor] Patcher: Dang thay the ma nguon bang ma hoa chong dich nguoc (Anti-Reverse)...")
     patched_count = 0
     # Thay thế các file nguồn trong pure
