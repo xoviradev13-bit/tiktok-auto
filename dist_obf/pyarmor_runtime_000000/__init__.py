@@ -1,2 +1,2 @@
-# Pyarmor 9.3.0 (trial), 000000, 2026-11-30T18:59:40.468035
+# Pyarmor 9.3.0 (trial), 000000, 2026-11-30T21:59:18.004926
 from .pyarmor_runtime import __pyarmor__

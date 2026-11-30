@@ -6458,11 +6458,11 @@
                 </div>
 
                 <!-- Video View Filters (Channel & Account) -->
-                <div id="campVideosFilterBar" style="display:flex; align-items:center; gap:8px;">
-                    <select id="filterCampVideoChannel" class="custom-select sort-select" style="min-width:145px; height:32px; font-size:11.5px;" onchange="applyCampaignVideoFilters()">
+                <div id="campVideosFilterBar" style="display:flex; align-items:center; gap:8px; flex-shrink:0;">
+                    <select id="filterCampVideoChannel" class="custom-select sort-select" style="min-width:135px; max-width:175px; height:32px; font-size:11.5px; text-overflow:ellipsis; overflow:hidden; white-space:nowrap;" onchange="applyCampaignVideoFilters()">
                         <option value="all">📺 Tất cả kênh nguồn</option>
                     </select>
-                    <select id="filterCampVideoAccount" class="custom-select sort-select" style="min-width:145px; height:32px; font-size:11.5px;" onchange="applyCampaignVideoFilters()">
+                    <select id="filterCampVideoAccount" class="custom-select sort-select" style="min-width:135px; max-width:175px; height:32px; font-size:11.5px; text-overflow:ellipsis; overflow:hidden; white-space:nowrap;" onchange="applyCampaignVideoFilters()">
                         <option value="all">👤 Tất cả nick TikTok</option>
                     </select>
                 </div>
@@ -7491,7 +7491,7 @@
     <script src="/static/js/modules/gpm_farm.js?v=20261130_05"></script>
     <script src="/static/js/modules/saved_channels.js?v=20261109_01"></script>
     <script src="/static/js/modules/channel_groups.js?v=20261123_01"></script>
-    <script src="/static/js/modules/campaigns.js?v=20261109_01"></script>
+    <script src="/static/js/modules/campaigns.js?v=20261130_06"></script>
     <script src="/static/js/modules/video_studio.js?v=20261109_01"></script>
     <script src="/static/js/modules/settings_dashboard.js?v=20261109_01"></script>
     <script src="/static/js/modules/system_logs.js?v=20261109_01"></script>

@@ -3138,6 +3138,27 @@ async function openCampaignLogs(campaignId, campaignName) {
         titleEl.setAttribute('data-tooltip', displayName);
     }
 
+    // Reset video list & filters immediately to loading state so user gets instant responsive feedback
+    const vListEl = document.getElementById('campaignVideosList');
+    if (vListEl) {
+        vListEl.innerHTML = `
+            <div style="display:flex; flex-direction:column; align-items:center; justify-content:center; padding:45px 20px; gap:10px;">
+                <i class="fa-solid fa-spinner fa-spin text-cyan" style="font-size:26px;"></i>
+                <span style="font-size:13.5px; font-weight:600; color:var(--text-primary);">Đang tải tiến độ video & phân phối nick...</span>
+            </div>
+        `;
+    }
+    const chSel = document.getElementById('filterCampVideoChannel');
+    if (chSel) {
+        chSel.innerHTML = '<option value="all">📺 Đang tải kênh...</option>';
+        chSel.disabled = true;
+    }
+    const accSel = document.getElementById('filterCampVideoAccount');
+    if (accSel) {
+        accSel.innerHTML = '<option value="all">👤 Đang tải nick TikTok...</option>';
+        accSel.disabled = true;
+    }
+
     modal.classList.add('show');
     modal.classList.add('active');
     await refreshCurrentCampaignLogs();
@@ -3156,46 +3177,153 @@ function closeCampaignLogsModal() {
 
 let cachedActiveCampaignVideos = [];
 
-function populateCampaignVideoFilterOptions(videos) {
+function populateCampaignVideoFilterOptions(videos, assignedChannels = [], assignedProfiles = []) {
     const chSel = document.getElementById('filterCampVideoChannel');
     const accSel = document.getElementById('filterCampVideoAccount');
     if (!chSel || !accSel) return;
 
+    chSel.disabled = false;
+    accSel.disabled = false;
+
     const curCh = chSel.value || 'all';
     const curAcc = accSel.value || 'all';
 
-    // Unique Channels & Accounts
-    const channelsMap = {};
-    const accountsMap = {};
+    // 1. CHANNELS DROPDOWN
+    const channelVideoCounts = {};
+    const channelNameMap = {};
 
     (videos || []).forEach(v => {
-        const chName = (v.channel_name || '').trim();
-        if (chName) {
-            channelsMap[chName] = (channelsMap[chName] || 0) + 1;
-        }
-        const acc = (v.tiktok_username || v.gpm_name || '').trim();
-        if (acc) {
-            const cleanAcc = acc.startsWith('@') ? acc : '@' + acc;
-            accountsMap[cleanAcc] = (accountsMap[cleanAcc] || 0) + 1;
+        const cid = (v.channel_id || '').trim();
+        const cname = (v.channel_name || '').trim() || cid || 'YouTube';
+        if (cid) {
+            channelVideoCounts[cid] = (channelVideoCounts[cid] || 0) + 1;
+            if (!channelNameMap[cid] || channelNameMap[cid] === cid) {
+                channelNameMap[cid] = cname;
+            }
         }
     });
 
-    let chOpts = '<option value="all">📺 Tất cả kênh nguồn</option>';
-    Object.keys(channelsMap).sort((a, b) => a.localeCompare(b, 'vi', { numeric: true, sensitivity: 'base' })).forEach(ch => {
-        chOpts += `<option value="${escapeHtml(ch)}">📺 ${escapeHtml(ch)} (${channelsMap[ch]})</option>`;
+    // Also incorporate all assigned channels of the campaign
+    (assignedChannels || []).forEach(ch => {
+        const cid = (ch.channel_id || '').trim();
+        const cname = (ch.channel_name || ch.title || '').trim();
+        if (cid) {
+            if (!channelNameMap[cid] || channelNameMap[cid] === cid) {
+                channelNameMap[cid] = cname || cid;
+            }
+        }
+    });
+
+    let chOpts = `<option value="all">📺 Tất cả kênh nguồn (${(videos || []).length} video)</option>`;
+    const sortedCids = Object.keys(channelNameMap).sort((a, b) => {
+        const nameA = channelNameMap[a] || a;
+        const nameB = channelNameMap[b] || b;
+        return nameA.localeCompare(nameB, 'vi', { numeric: true, sensitivity: 'base' });
+    });
+
+    const truncOpt = (str, maxLen = 22) => {
+        const s = (str || '').trim();
+        return s.length > maxLen ? s.slice(0, maxLen - 1) + '…' : s;
+    };
+
+    sortedCids.forEach(cid => {
+        const cname = channelNameMap[cid] || cid;
+        const count = channelVideoCounts[cid] || 0;
+        const fullLabel = `${cname} (${count})`;
+        const shortLabel = `${truncOpt(cname, 22)} (${count})`;
+        chOpts += `<option value="${escapeHtml(cid)}" title="${escapeHtml(fullLabel)}">📺 ${escapeHtml(shortLabel)}</option>`;
     });
     chSel.innerHTML = chOpts;
-    if (curCh && chSel.querySelector(`option[value="${curCh}"]`)) chSel.value = curCh;
+    if (curCh && chSel.querySelector(`option[value="${curCh}"]`)) {
+        chSel.value = curCh;
+    } else {
+        chSel.value = 'all';
+    }
 
-    let accOpts = '<option value="all">👤 Tất cả nick TikTok</option>';
-    Object.keys(accountsMap).sort((a, b) => a.localeCompare(b, 'vi', { numeric: true, sensitivity: 'base' })).forEach(acc => {
-        accOpts += `<option value="${escapeHtml(acc)}">👤 ${escapeHtml(acc)} (${accountsMap[acc]})</option>`;
+    // 2. ACCOUNTS DROPDOWN
+    let unassignedCount = 0;
+    const profileVideoCounts = {};
+    const profileObjMap = {};
+
+    // Register assigned profiles from campaign
+    (assignedProfiles || []).forEach(p => {
+        const pid = String(p.id);
+        profileObjMap[pid] = {
+            id: p.id,
+            name: p.name || `Profile #${p.id}`,
+            username: (p.tiktok_username || '').replace(/^@/, '')
+        };
     });
+
+    // Count video distributions
+    (videos || []).forEach(v => {
+        const pid = v.gpm_id ? String(v.gpm_id) : '';
+        const uname = (v.tiktok_username || '').replace(/^@/, '').trim();
+        const gname = (v.gpm_name || '').trim();
+
+        if (!pid && !uname && !gname) {
+            unassignedCount++;
+        } else {
+            const key = pid || uname || gname;
+            profileVideoCounts[key] = (profileVideoCounts[key] || 0) + 1;
+            if (!profileObjMap[key]) {
+                profileObjMap[key] = {
+                    id: v.gpm_id || null,
+                    name: gname || (pid ? `Profile #${pid}` : ''),
+                    username: uname
+                };
+            }
+        }
+    });
+
+    let accOpts = `<option value="all">👤 Tất cả nick TikTok (${(videos || []).length})</option>`;
+    if (unassignedCount > 0) {
+        accOpts += `<option value="unassigned">⏳ Đang xếp lịch / Chưa gán (${unassignedCount})</option>`;
+    }
+
+    const sortedProfiles = Object.keys(profileObjMap).sort((a, b) => {
+        const pa = profileObjMap[a];
+        const pb = profileObjMap[b];
+        const labelA = pa.username ? `@${pa.username}` : (pa.name || a);
+        const labelB = pb.username ? `@${pb.username}` : (pb.name || b);
+        return labelA.localeCompare(labelB, 'vi', { numeric: true, sensitivity: 'base' });
+    });
+
+    sortedProfiles.forEach(key => {
+        const p = profileObjMap[key];
+        const count = profileVideoCounts[key] || 0;
+        let fullLabel = '';
+        let shortLabel = '';
+        if (p.username) {
+            fullLabel = `@${p.username}${p.name ? ` [${p.name}]` : ''}`;
+            shortLabel = `@${truncOpt(p.username, 14)}${p.name ? ` [${truncOpt(p.name, 10)}]` : ''}`;
+        } else {
+            fullLabel = p.name || `Profile #${p.id || key}`;
+            shortLabel = truncOpt(fullLabel, 22);
+        }
+        accOpts += `<option value="${escapeHtml(key)}" title="${escapeHtml(fullLabel)} (${count})">👤 ${escapeHtml(shortLabel)} (${count})</option>`;
+    });
+
     accSel.innerHTML = accOpts;
-    if (curAcc && accSel.querySelector(`option[value="${curAcc}"]`)) accSel.value = curAcc;
+    if (curAcc && accSel.querySelector(`option[value="${curAcc}"]`)) {
+        accSel.value = curAcc;
+    } else {
+        accSel.value = 'all';
+    }
+
+    const chOpt = chSel.options[chSel.selectedIndex];
+    if (chOpt) chSel.title = chOpt.title || chOpt.textContent;
+    const accOpt = accSel.options[accSel.selectedIndex];
+    if (accOpt) accSel.title = accOpt.title || accOpt.textContent;
 }
 
 function applyCampaignVideoFilters() {
+    const chSel = document.getElementById('filterCampVideoChannel');
+    const accSel = document.getElementById('filterCampVideoAccount');
+    const chOpt = chSel && chSel.options[chSel.selectedIndex];
+    if (chOpt) chSel.title = chOpt.title || chOpt.textContent;
+    const accOpt = accSel && accSel.options[accSel.selectedIndex];
+    if (accOpt) accSel.title = accOpt.title || accOpt.textContent;
     renderCampaignVideosList();
 }
 
@@ -3209,14 +3337,30 @@ function renderCampaignVideosList() {
     const selectedAccount = accSel ? accSel.value : 'all';
 
     let filtered = [...cachedActiveCampaignVideos];
+
+    // Filter by Channel (supports channel_id and channel_name)
     if (selectedChannel !== 'all') {
-        filtered = filtered.filter(v => (v.channel_name || '').trim() === selectedChannel);
+        filtered = filtered.filter(v => {
+            const cid = (v.channel_id || '').trim();
+            const cname = (v.channel_name || '').trim();
+            return cid === selectedChannel || cname === selectedChannel;
+        });
     }
+
+    // Filter by Account (supports 'unassigned', profile id, username, or profile name)
     if (selectedAccount !== 'all') {
         filtered = filtered.filter(v => {
-            const acc = (v.tiktok_username || v.gpm_name || '').trim();
-            const cleanAcc = acc.startsWith('@') ? acc : '@' + acc;
-            return cleanAcc === selectedAccount;
+            const pid = v.gpm_id ? String(v.gpm_id) : '';
+            const uname = (v.tiktok_username || '').replace(/^@/, '').trim();
+            const gname = (v.gpm_name || '').trim();
+
+            if (selectedAccount === 'unassigned') {
+                return !pid && !uname && !gname;
+            }
+
+            return pid === selectedAccount ||
+                   uname.toLowerCase() === selectedAccount.toLowerCase() ||
+                   gname.toLowerCase() === selectedAccount.toLowerCase();
         });
     }
 
@@ -3270,7 +3414,7 @@ function renderCampaignVideosList() {
                 <div style="flex:1 1 260px; min-width:0; max-width:320px; overflow:hidden;">
                     <div style="display:flex; align-items:center; gap:8px; font-size:11.5px; color:var(--text-muted); margin-bottom:3px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">
                         <span style="color:#ff0000; flex-shrink:0;"><i class="fa-brands fa-youtube"></i></span>
-                        <strong style="color:var(--accent-blue); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(v.channel_name || 'YouTube')}</strong>
+                        <strong style="color:var(--accent-blue); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escapeHtml(v.channel_name || 'YouTube')}">${escapeHtml(v.channel_name || 'YouTube')}</strong>
                         <span style="flex-shrink:0;">• ${escapeHtml(typeof formatVietnamTime === 'function' ? formatVietnamTime(v.created_at, false) : (v.created_at ? v.created_at.substring(0, 16) : ''))}</span>
                         ${v.duration ? `<span class="badge" style="font-size:10px; background:rgba(255,255,255,0.06); flex-shrink:0;">${v.duration}s</span>` : ''}
                     </div>
@@ -3366,7 +3510,7 @@ async function refreshCurrentCampaignLogs() {
 
         // 1. Save and Render Video Pipeline Flow with Filters
         cachedActiveCampaignVideos = data.videos || [];
-        populateCampaignVideoFilterOptions(cachedActiveCampaignVideos);
+        populateCampaignVideoFilterOptions(cachedActiveCampaignVideos, data.assigned_channels || [], data.assigned_profiles || []);
         renderCampaignVideosList();
 
         // 2. Render Activity Logs

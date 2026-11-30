@@ -1604,6 +1604,14 @@ tr.row-saved:hover td:last-child:not([colspan]) {
     background-size: 13px 13px;
 }
 
+#filterCampVideoChannel option,
+#filterCampVideoAccount option {
+    max-width: 175px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
 .sort-dir-btn {
     display: inline-flex;
     align-items: center;

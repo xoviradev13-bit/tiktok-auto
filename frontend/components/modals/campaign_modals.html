@@ -1669,11 +1669,11 @@
                 </div>
 
                 <!-- Video View Filters (Channel & Account) -->
-                <div id="campVideosFilterBar" style="display:flex; align-items:center; gap:8px;">
-                    <select id="filterCampVideoChannel" class="custom-select sort-select" style="min-width:145px; height:32px; font-size:11.5px;" onchange="applyCampaignVideoFilters()">
+                <div id="campVideosFilterBar" style="display:flex; align-items:center; gap:8px; flex-shrink:0;">
+                    <select id="filterCampVideoChannel" class="custom-select sort-select" style="min-width:135px; max-width:175px; height:32px; font-size:11.5px; text-overflow:ellipsis; overflow:hidden; white-space:nowrap;" onchange="applyCampaignVideoFilters()">
                         <option value="all">📺 Tất cả kênh nguồn</option>
                     </select>
-                    <select id="filterCampVideoAccount" class="custom-select sort-select" style="min-width:145px; height:32px; font-size:11.5px;" onchange="applyCampaignVideoFilters()">
+                    <select id="filterCampVideoAccount" class="custom-select sort-select" style="min-width:135px; max-width:175px; height:32px; font-size:11.5px; text-overflow:ellipsis; overflow:hidden; white-space:nowrap;" onchange="applyCampaignVideoFilters()">
                         <option value="all">👤 Tất cả nick TikTok</option>
                     </select>
                 </div>

@@ -3384,6 +3384,34 @@ def get_campaign_logs(campaign_id: int):
                 completed_tasks += row[1] or 0
                 failed_tasks += row[2] or 0
 
+    # Danh sách tất cả kênh nguồn được gán vào chiến dịch này
+    assigned_channels = []
+    if ch_ids:
+        c_chunk = ch_ids[:400]
+        c_ph = ",".join("?" for _ in c_chunk)
+        cursor.execute(f'''
+            SELECT channel_id, 
+                   COALESCE(NULLIF(TRIM(display_name), ''), NULLIF(TRIM(title), ''), channel_id) as channel_name,
+                   title
+            FROM channels 
+            WHERE channel_id IN ({c_ph})
+            ORDER BY channel_name ASC
+        ''', tuple(c_chunk))
+        assigned_channels = [dict(r) for r in cursor.fetchall()]
+
+    # Danh sách tất cả tài khoản GPM/TikTok được gán vào chiến dịch này
+    assigned_profiles = []
+    if gpm_ids:
+        g_chunk = gpm_ids[:400]
+        g_ph = ",".join("?" for _ in g_chunk)
+        cursor.execute(f'''
+            SELECT id, gpm_id, name, tiktok_username
+            FROM gpm_profiles
+            WHERE id IN ({g_ph})
+            ORDER BY name ASC
+        ''', tuple(g_chunk))
+        assigned_profiles = [dict(r) for r in cursor.fetchall()]
+
     # Chi tiết danh sách video & tài khoản TikTok nhận bài của chiến dịch này
     campaign_videos = []
     if ch_ids:
@@ -3391,7 +3419,8 @@ def get_campaign_logs(campaign_id: int):
         placeholders = ",".join("?" for _ in sample_ch_ids)
         cursor.execute(f'''
             SELECT v.id, v.title, v.duration, v.status, v.download_path, v.rendered_path, v.created_at,
-                   v.channel_id, COALESCE(c.display_name, c.title, v.channel_id) as channel_name,
+                   v.channel_id, 
+                   COALESCE(NULLIF(TRIM(c.display_name), ''), NULLIF(TRIM(c.title), ''), v.channel_id) as channel_name,
                    ut.id as upload_task_id, ut.status as upload_status, ut.scheduled_time, ut.uploaded_at,
                    gp.id as gpm_id, gp.name as gpm_name, gp.tiktok_username
             FROM videos v
@@ -3399,7 +3428,7 @@ def get_campaign_logs(campaign_id: int):
             LEFT JOIN upload_tasks ut ON ut.video_id = v.id
             LEFT JOIN gpm_profiles gp ON ut.gpm_profile_id = gp.id
             WHERE v.channel_id IN ({placeholders})
-            ORDER BY v.id DESC LIMIT 50
+            ORDER BY v.id DESC LIMIT 100
         ''', tuple(sample_ch_ids))
         campaign_videos = [dict(r) for r in cursor.fetchall()]
         for cv in campaign_videos:
@@ -3464,6 +3493,8 @@ def get_campaign_logs(campaign_id: int):
             "failed_tasks": failed_tasks
         },
         "videos": campaign_videos,
+        "assigned_channels": assigned_channels,
+        "assigned_profiles": assigned_profiles,
         "logs": c_logs[:80]
     }
 
