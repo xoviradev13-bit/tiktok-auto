@@ -316,6 +316,78 @@ def parse_video_item_to_dict(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     }
 
 
+def sum_video_views_last_7_days(videos: List[Dict[str, Any]], now: Optional[datetime] = None) -> int:
+    """Tính tổng views của các video đăng trong 7 ngày gần nhất (múi giờ GMT+7)."""
+    if not videos:
+        return 0
+    vn_tz = timezone(timedelta(hours=7))
+    ref_now = now or datetime.now(vn_tz)
+    if not ref_now.tzinfo:
+        ref_now = ref_now.replace(tzinfo=vn_tz)
+
+    total = 0
+    for v in videos:
+        raw_posted = v.get("posted_at")
+        if not raw_posted:
+            continue
+        dt_val = None
+        if isinstance(raw_posted, datetime):
+            dt_val = raw_posted.astimezone(vn_tz) if raw_posted.tzinfo else raw_posted.replace(tzinfo=vn_tz)
+        elif isinstance(raw_posted, (int, float)):
+            ts = raw_posted / 1000.0 if raw_posted > 1e11 else float(raw_posted)
+            dt_val = datetime.fromtimestamp(ts, tz=vn_tz)
+        elif isinstance(raw_posted, str):
+            try:
+                s = raw_posted.strip().replace("Z", "+00:00").replace(" ", "T")
+                parsed = datetime.fromisoformat(s)
+                dt_val = parsed.astimezone(vn_tz) if parsed.tzinfo else parsed.replace(tzinfo=vn_tz)
+            except Exception:
+                try:
+                    dt_val = datetime.strptime(raw_posted.strip()[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=vn_tz)
+                except Exception:
+                    dt_val = None
+        if dt_val is None:
+            continue
+
+        age_sec = (ref_now - dt_val).total_seconds()
+        if -300 <= age_sec <= 7 * 86400:
+            try:
+                total += int(v.get("views") if v.get("views") is not None else (v.get("views_count") or 0))
+            except Exception:
+                pass
+    return total
+
+
+def sum_studio_insight_period(history: Optional[List[Dict[str, Any]]], period_days: int = 7) -> int:
+    """
+    Tính tổng metric từ TikTok Studio insight history (cũ -> mới) chuẩn Untitled-8:
+    - Cắt bỏ các ngày cuối có status == 2 (chưa chốt số liệu).
+    - Cộng tối đa `period_days` ngày đã chốt gần nhất.
+    """
+    if not isinstance(history, list) or period_days <= 0:
+        return 0
+    trim = 0
+    for item in reversed(history):
+        try:
+            if int(item.get("status", 0)) == 2:
+                trim += 1
+            else:
+                break
+        except Exception:
+            break
+    end = len(history) - trim
+    if end <= 0:
+        return 0
+    start = max(0, end - period_days)
+    total = 0
+    for idx in range(start, end):
+        try:
+            total += int(history[idx].get("value") or 0)
+        except Exception:
+            pass
+    return total
+
+
 def fetch_tiktok_studio_videos(
     sess: requests.Session,
     username: Optional[str] = None,
@@ -525,12 +597,13 @@ def fetch_account_info_from_gpm(profile_id: str, storage_path_hint: Optional[str
         except Exception:
             pass
 
-        # Bước 1.3: Aweme Insight API
+        # Bước 1.3: Aweme Insight API (chuẩn Untitled-8: request 14 ngày để trừ status=2 vẫn đủ 7 ngày đã chốt)
+        got_vv_insight = False
         try:
             tz_offset = -25200  # GMT+7
             type_req = json.dumps([
-                {"insigh_type": "vv_history", "days": 7, "end_days": 1},
-                {"insigh_type": "follower_num_history", "days": 7, "end_days": 1},
+                {"insigh_type": "vv_history", "days": 14, "end_days": 1},
+                {"insigh_type": "follower_num_history", "days": 14, "end_days": 1},
             ])
             r_aweme = sess.get(
                 f"https://www.tiktok.com/aweme/v2/data/insight/?tz_offset={tz_offset}&type_requests={type_req}",
@@ -541,12 +614,15 @@ def fetch_account_info_from_gpm(profile_id: str, storage_path_hint: Optional[str
                 fn_hist = adata.get("follower_num_history") or []
                 if fn_hist:
                     for item in reversed(fn_hist):
+                        if item.get("status") == 2:
+                            continue
                         if item.get("value") is not None:
                             followers = int(item["value"])
                             break
-                vv_hist = adata.get("vv_history") or []
-                if vv_hist:
-                    views_7d = sum(item.get("value", 0) for item in vv_hist if item.get("value"))
+                vv_hist = adata.get("vv_history")
+                if isinstance(vv_hist, list):
+                    got_vv_insight = True
+                    views_7d = sum_studio_insight_period(vv_hist, 7)
         except Exception:
             pass
 
@@ -573,7 +649,11 @@ def fetch_account_info_from_gpm(profile_id: str, storage_path_hint: Optional[str
             except Exception as ve:
                 log_event("WARNING", f"[ZeroRAM] Lỗi cào video TikTok Studio cho {profile_id}: {ve}")
 
-            log_event("INFO", f"✅ [GPMZeroRAM] {profile_id}: TikTok @{username} ({nickname}) - {followers:,} followers ({len(videos)} videos cào được, Creator Program: {creator_program})")
+            # Nếu Insight API không trả vv_history, tính views 7 ngày từ các video đăng trong 7 ngày gần nhất
+            if not got_vv_insight and videos:
+                views_7d = sum_video_views_last_7_days(videos)
+
+            log_event("INFO", f"✅ [GPMZeroRAM] {profile_id}: TikTok @{username} ({nickname}) - {followers:,} followers ({views_7d:,} views 7d, {len(videos)} videos cào được, Creator Program: {creator_program})")
             return {
                 "found": True,
                 "is_logged_in": True,

@@ -28,7 +28,7 @@
     <!-- Font Awesome Icons -->
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.2/css/all.min.css">
     <link rel="stylesheet" href="/static/css/style.css?v=20261130_09">
-    <link rel="stylesheet" href="/static/css/theme.css?v=20261130_09">
+    <link rel="stylesheet" href="/static/css/theme.css?v=20261201_01">
     <link rel="icon" type="image/x-icon" href="/logo/app-logo.ico">
     <link rel="shortcut icon" type="image/x-icon" href="/logo/app-logo.ico">
     <link rel="apple-touch-icon" href="/logo/app-logo.png">
@@ -2098,7 +2098,7 @@
                     <i class="fa-solid fa-broom text-cyan"></i> Dọn File Đã Đăng
                 </button>
                 <button class="btn btn-sm btn-secondary" id="btnRefreshPipelineQueue"
-                    onclick="loadPipelineStatus(true)"><i class="fa-solid fa-rotate" id="iconRefreshPipelineQueue"></i>
+                    onclick="loadPipelineStatus(true, this)"><i class="fa-solid fa-rotate" id="iconRefreshPipelineQueue"></i>
                     <span>Làm Mới</span></button>
             </div>
         </div>
@@ -2163,8 +2163,9 @@
                     data-tooltip="Xuất lịch sử tiến trình video ra file CSV">
                     <i class="fa-solid fa-file-csv"></i> Xuất CSV
                 </button>
-                <button class="btn btn-sm btn-secondary" onclick="loadPipelineStatus()"><i
-                        class="fa-solid fa-rotate"></i> Cập Nhật</button>
+                <button class="btn btn-sm btn-secondary" id="btnUpdatePipelineTable"
+                    onclick="loadPipelineStatus(true, this)"><i class="fa-solid fa-rotate" id="iconUpdatePipelineTable"></i>
+                    <span>Cập Nhật</span></button>
             </div>
         </div>
         <div class="table-responsive mt-3">
@@ -2365,19 +2366,15 @@
                         </select>
                     </div>
 
-                    <!-- Filter Creator Program (Yes / No) -->
+                    <!-- Filter Creator Program (Đã bật / Chưa bật) -->
                     <div class="sort-control">
                         <label for="filterGpmCreatorProgram"><i class="fa-solid fa-certificate text-gold"></i> Creator
                             Program:</label>
                         <select id="filterGpmCreatorProgram" class="custom-select" style="min-width: 145px;"
                             onchange="renderGpmProfilesTable()">
                             <option value="ALL" selected>Tất cả Creator Program</option>
-                            <option value="YES">✅ Đã bật Creator (Yes)</option>
-                            <option value="NO">❌ Chưa bật Creator (No)</option>
-                            <option value="ACTIVE">⚡ Đang hoạt động (Active)</option>
-                            <option value="NOT_ENROLLED">⏸️ Chưa bật (Đủ 10K)</option>
-                            <option value="INELIGIBLE">➖ Chưa đủ ĐK (&lt; 10K)</option>
-                            <option value="BANNED">🚫 Bị cấm / Ngừng</option>
+                            <option value="YES">✅ Đã bật Creator</option>
+                            <option value="NO">❌ Chưa bật Creator</option>
                         </select>
                     </div>
 
@@ -2492,7 +2489,8 @@
                             Followers <i class="fa-solid fa-sort sort-icon"></i>
                         </th>
                         <th class="sortable" id="th-gpm-total_views" onclick="handleGpmHeaderSort('total_views')"
-                            title="Bấm để sắp xếp theo Tổng Views" style="min-width: 105px;">
+                            title="Tổng lượt xem (Views) trong 7 ngày gần nhất — Bấm để sắp xếp"
+                            style="min-width: 105px;">
                             Tổng Views <i class="fa-solid fa-sort sort-icon"></i>
                         </th>
                         <th class="sortable" id="th-gpm-campaign" onclick="handleGpmHeaderSort('campaign_name')"
@@ -3001,8 +2999,9 @@
                 <p class="panel-sub">Thêm, chỉnh sửa và xoay vòng API Keys. Hỗ trợ nhiều YouTube API Key để
                     tránh hết quota.</p>
             </div>
-            <button class="btn btn-sm btn-secondary" onclick="loadApiKeySettings()"><i class="fa-solid fa-rotate"></i>
-                Làm Mới</button>
+            <button class="btn btn-sm btn-secondary" id="btnRefreshSettingsKeys"
+                onclick="loadApiKeySettings(true, this)"><i class="fa-solid fa-rotate"></i>
+                <span>Làm Mới</span></button>
         </div>
 
         <!-- Giao Diện & Ngôn Ngữ -->
@@ -7488,12 +7487,12 @@
     <!-- Core Scripts & Modules -->
     <script src="/static/js/i18n.js?v=20261108_06"></script>
     <script src="/static/js/app.js?v=20261109_01"></script>
-    <script src="/static/js/modules/gpm_farm.js?v=20261130_05"></script>
+    <script src="/static/js/modules/gpm_farm.js?v=20261201_04"></script>
     <script src="/static/js/modules/saved_channels.js?v=20261109_01"></script>
     <script src="/static/js/modules/channel_groups.js?v=20261123_01"></script>
-    <script src="/static/js/modules/campaigns.js?v=20261130_06"></script>
+    <script src="/static/js/modules/campaigns.js?v=20261202_01"></script>
     <script src="/static/js/modules/video_studio.js?v=20261109_01"></script>
-    <script src="/static/js/modules/settings_dashboard.js?v=20261109_01"></script>
+    <script src="/static/js/modules/settings_dashboard.js?v=20261202_01"></script>
     <script src="/static/js/modules/system_logs.js?v=20261109_01"></script>
     <script src="/static/js/video_manager.js?v=20261109_02"></script>
     <script>

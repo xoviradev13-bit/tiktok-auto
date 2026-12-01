@@ -106,7 +106,10 @@ function getProfileGroupName(p) {
     return '';
 }
 
-async function loadGpmProfiles() {
+let _gpmLoadInFlight = false;
+let _gpmLoadPending = false;
+
+async function loadGpmProfiles(options = {}) {
     const tbody = document.getElementById('gpmTableBody');
     if (tbody && (!cachedGpmProfiles || cachedGpmProfiles.length === 0)) {
         tbody.innerHTML = `
@@ -122,15 +125,31 @@ async function loadGpmProfiles() {
         `;
     }
 
+    if (_gpmLoadInFlight) {
+        _gpmLoadPending = true;
+        return;
+    }
+    _gpmLoadInFlight = true;
     try {
-        await loadProxyPool();
-        const res = await fetch('/api/gpm/profiles');
+        // Chỉ chờ loadProxyPool ở lần đầu; các lần refresh realtime chạy song song để không làm trễ bảng
+        if (!cachedProxyPool || cachedProxyPool.length === 0 || options.refreshProxies) {
+            await loadProxyPool();
+        } else {
+            loadProxyPool().catch(() => { });
+        }
+        const res = await fetch('/api/gpm/profiles?_t=' + Date.now());
         const profiles = await res.json();
         cachedGpmProfiles = profiles;
         populateGpmGroupAndCampaignFilters();
         renderGpmProfilesTable();
     } catch (err) {
         console.error('Lỗi nạp profiles:', err);
+    } finally {
+        _gpmLoadInFlight = false;
+        if (_gpmLoadPending) {
+            _gpmLoadPending = false;
+            await loadGpmProfiles();
+        }
     }
 }
 
@@ -342,16 +361,12 @@ async function exportGpmProfilesCsv() {
         list = list.filter(p => !isProfileEligible(p));
     }
 
-    // Filter Creator Program (Yes / No / Specific)
+    // Filter Creator Program (Đã bật / Chưa bật)
     if (filterCreatorProgram !== 'ALL') {
         list = list.filter(p => {
             const cpStatus = (p.creator_program || (isProfileEligible(p) ? 'active' : 'ineligible')).toLowerCase();
             if (filterCreatorProgram === 'YES') return cpStatus === 'active';
             if (filterCreatorProgram === 'NO') return cpStatus !== 'active';
-            if (filterCreatorProgram === 'ACTIVE') return cpStatus === 'active';
-            if (filterCreatorProgram === 'NOT_ENROLLED') return cpStatus === 'not_enrolled';
-            if (filterCreatorProgram === 'INELIGIBLE') return cpStatus === 'ineligible';
-            if (filterCreatorProgram === 'BANNED') return cpStatus === 'banned';
             return true;
         });
     }
@@ -560,15 +575,11 @@ function renderGpmProfilesTable() {
         if (filterBeta === 'ELIGIBLE' && !isProfileEligible(p)) return false;
         if (filterBeta === 'INELIGIBLE' && isProfileEligible(p)) return false;
 
-        // Creator Program Filter (Yes / No / Specific)
+        // Creator Program Filter (Đã bật / Chưa bật)
         if (filterCreatorProgram !== 'ALL') {
             const cpStatus = (p.creator_program || (isProfileEligible(p) ? 'active' : 'ineligible')).toLowerCase();
             if (filterCreatorProgram === 'YES' && cpStatus !== 'active') return false;
             if (filterCreatorProgram === 'NO' && cpStatus === 'active') return false;
-            if (filterCreatorProgram === 'ACTIVE' && cpStatus !== 'active') return false;
-            if (filterCreatorProgram === 'NOT_ENROLLED' && cpStatus !== 'not_enrolled') return false;
-            if (filterCreatorProgram === 'INELIGIBLE' && cpStatus !== 'ineligible') return false;
-            if (filterCreatorProgram === 'BANNED' && cpStatus !== 'banned') return false;
         }
 
         // Flop / Performance Filter
@@ -1009,8 +1020,9 @@ function renderGpmProfilesTable() {
                 : `<span class="text-muted" style="font-size:11px; opacity:0.6;">—</span>`;
 
             const totViews = Number(p.total_views) || 0;
+            const viewsTooltip = `📊 Tổng lượt xem trong 7 ngày gần nhất: ${totViews.toLocaleString('vi-VN')} views`;
             const viewsDisplay = `
-                <div>
+                <div class="has-tooltip tooltip-top" data-tooltip="${escapeHtml(viewsTooltip)}" style="display:inline-flex; align-items:baseline; gap:2px;">
                     <strong style="font-size:13.5px; color:#38bdf8;">
                         <i class="fa-solid fa-eye" style="font-size:10.5px; opacity:0.8; margin-right:3px;"></i>${totViews.toLocaleString('vi-VN')}
                     </strong>
@@ -1675,7 +1687,7 @@ async function scanSingleProfileFollowers(gpmId, btn) {
         if (data.success) {
             const fStr = (data.followers || 0).toLocaleString();
             showToast(`✅ Quét thành công: @${data.username || 'N/A'} đạt ${fStr} followers!`);
-            loadGpmProfiles();
+            await loadGpmProfiles();
             loadDashboardStats();
             return data;
         } else {
@@ -1695,6 +1707,19 @@ async function scanSingleProfileFollowers(gpmId, btn) {
 // Quét follower toàn bộ nick tuần tự với Live Progress & Nút Dừng
 let _scanProgressPoller = null;
 let _lastScanProgressIndex = 0;
+let _scanHideTimer = null;
+
+function _setStopScanBtnState(stopping) {
+    const stopBtn = document.getElementById('btnStopScanFollowers');
+    if (!stopBtn) return;
+    if (stopping) {
+        stopBtn.disabled = true;
+        stopBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Đang Dừng...';
+    } else {
+        stopBtn.disabled = false;
+        stopBtn.innerHTML = '<i class="fa-solid fa-hand"></i> Dừng Quét';
+    }
+}
 
 async function checkScanProgress() {
     try {
@@ -1710,6 +1735,15 @@ async function checkScanProgress() {
         if (!container) return;
 
         if (data.is_scanning) {
+            if (_scanHideTimer) {
+                clearTimeout(_scanHideTimer);
+                _scanHideTimer = null;
+            }
+            // Nếu vào tab khi đang có tiến trình quét chạy ngầm, tự động bật poller
+            if (!_scanProgressPoller) {
+                _scanProgressPoller = setInterval(checkScanProgress, 800);
+            }
+
             container.style.display = 'block';
             if (scanBtn) {
                 scanBtn.disabled = true;
@@ -1720,11 +1754,19 @@ async function checkScanProgress() {
             const current = data.current !== undefined ? data.current : (data.current_index !== undefined ? data.current_index : 0);
             const pct = data.percent !== undefined ? data.percent : (total > 0 ? Math.round((current / total) * 100) : 0);
 
-            if (titleEl) {
-                if (data.current_profile_name) {
-                    titleEl.innerHTML = `Đang quét: <span style="color:var(--accent-cyan); font-weight:700;">${escapeHtml(data.current_profile_name)}</span> [${current}/${total}]`;
-                } else {
-                    titleEl.textContent = `Đang quét Follower [${current}/${total}]...`;
+            if (data.cancelling) {
+                _setStopScanBtnState(true);
+                if (titleEl) {
+                    titleEl.innerHTML = `🛑 Đang dừng quét... [${current}/${total}]`;
+                }
+            } else {
+                _setStopScanBtnState(false);
+                if (titleEl) {
+                    if (data.current_profile_name) {
+                        titleEl.innerHTML = `Đang quét: <span style="color:var(--accent-cyan); font-weight:700;">${escapeHtml(data.current_profile_name)}</span> [${current}/${total}]`;
+                    } else {
+                        titleEl.textContent = `Đang quét Follower [${current}/${total}]...`;
+                    }
                 }
             }
             if (subEl) {
@@ -1747,23 +1789,39 @@ async function checkScanProgress() {
             }
             _lastScanProgressIndex = 0;
 
-            if (container.style.display !== 'none') {
-                if (fillEl) fillEl.style.width = '100%';
-                if (pctEl) pctEl.textContent = '100%';
-                if (titleEl) titleEl.textContent = data.status_message || data.message || 'Đã hoàn thành quét Follower!';
-                setTimeout(() => {
+            const wasVisible = container.style.display !== 'none';
+            if (wasVisible) {
+                if (data.cancelled) {
+                    const cancelPct = data.percent !== undefined ? data.percent : 0;
+                    if (fillEl) fillEl.style.width = `${cancelPct}%`;
+                    if (pctEl) pctEl.textContent = `${cancelPct}%`;
+                    if (titleEl) titleEl.textContent = data.status_message || data.message || '🛑 Đã dừng quét';
+                    if (subEl) subEl.textContent = 'Tiến trình quét đã dừng theo yêu cầu.';
+                } else {
+                    if (fillEl) fillEl.style.width = '100%';
+                    if (pctEl) pctEl.textContent = '100%';
+                    if (titleEl) titleEl.textContent = data.status_message || data.message || 'Đã hoàn thành quét Follower!';
+                }
+                if (_scanHideTimer) clearTimeout(_scanHideTimer);
+                _scanHideTimer = setTimeout(() => {
                     container.style.display = 'none';
                     if (fillEl) fillEl.style.width = '0%';
-                }, 2500);
+                    _setStopScanBtnState(false);
+                    _scanHideTimer = null;
+                }, data.cancelled ? 1800 : 2500);
+            } else {
+                _setStopScanBtnState(false);
             }
 
             if (scanBtn) {
                 scanBtn.disabled = false;
-                scanBtn.innerHTML = '<i class="fa-solid fa-magnifying-glass-chart"></i> Quét Follower';
+                scanBtn.innerHTML = '<i class="fa-solid fa-magnifying-glass-chart"></i> Quét Dữ Liệu TikTok';
             }
 
-            loadGpmProfiles();
-            loadDashboardStats();
+            if (wasVisible) {
+                loadGpmProfiles();
+                loadDashboardStats();
+            }
         }
     } catch (err) {
         console.error('Lỗi kiểm tra tiến độ quét:', err);
@@ -1774,30 +1832,33 @@ function startScanProgressPolling() {
     if (_scanProgressPoller) clearInterval(_scanProgressPoller);
     _lastScanProgressIndex = 0;
     checkScanProgress();
-    _scanProgressPoller = setInterval(checkScanProgress, 800);
+    if (!_scanProgressPoller) {
+        _scanProgressPoller = setInterval(checkScanProgress, 800);
+    }
 }
 
 async function stopAllProfilesScan(btn) {
-    const origHtml = btn ? btn.innerHTML : '';
-    if (btn) {
-        btn.disabled = true;
-        btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Đang Dừng...';
+    _setStopScanBtnState(true);
+    const titleEl = document.getElementById('scanProgressTitle');
+    const subEl = document.getElementById('scanProgressSubtitle');
+    if (titleEl) titleEl.textContent = '🛑 Đang dừng quét...';
+    if (subEl) subEl.textContent = 'Đang gửi lệnh dừng và đóng các profile đang chạy...';
+
+    // Đảm bảo poller luôn chạy để tự ẩn banner ngay khi backend dừng xong
+    if (!_scanProgressPoller) {
+        _scanProgressPoller = setInterval(checkScanProgress, 600);
     }
+
     showToast('🛑 Đang yêu cầu dừng quét... Nick hiện tại sẽ được đóng ngay lập tức.');
     try {
         const res = await fetch('/api/profiles/scan-stop', { method: 'POST' });
         const data = await res.json();
         showToast(data.message || 'Đã gửi lệnh dừng tiến trình quét thành công!');
-        setTimeout(checkScanProgress, 500);
+        setTimeout(checkScanProgress, 300);
+        setTimeout(checkScanProgress, 1000);
     } catch (err) {
         showToast('Lỗi khi dừng quét: ' + err.message, true);
-    } finally {
-        setTimeout(() => {
-            if (btn) {
-                btn.disabled = false;
-                btn.innerHTML = origHtml;
-            }
-        }, 1500);
+        _setStopScanBtnState(false);
     }
 }
 
@@ -3163,6 +3224,11 @@ function getCurrentlyFilteredGpmProfiles() {
         }
         if (filterBeta === 'ELIGIBLE' && !isProfileEligible(p)) return false;
         if (filterBeta === 'INELIGIBLE' && isProfileEligible(p)) return false;
+        if (filterCreatorProgram !== 'ALL') {
+            const cpStatus = (p.creator_program || (isProfileEligible(p) ? 'active' : 'ineligible')).toLowerCase();
+            if (filterCreatorProgram === 'YES' && cpStatus !== 'active') return false;
+            if (filterCreatorProgram === 'NO' && cpStatus === 'active') return false;
+        }
         if (keyword) {
             const matchName = (p.name || '').toLowerCase().includes(keyword);
             const matchUsername = (p.tiktok_username || '').toLowerCase().includes(keyword);
@@ -3690,14 +3756,26 @@ function openProfileDetailModal(gpmId) {
     }
 
     // Tải chi tiết và danh sách video từ backend
-    fetch(`/api/gpm/profiles/${encodeURIComponent(gpmId)}`)
+    fetch(`/api/gpm/profiles/${encodeURIComponent(gpmId)}?_t=${Date.now()}`)
         .then(res => res.json())
         .then(data => {
-            if (activeDetailGpmId === gpmId && data && !data.detail) {
-                try {
-                    populateProfileDetailData(data);
-                } catch (err) {
-                    console.warn('Lỗi render chi tiết profile từ API:', err);
+            if (data && !data.detail) {
+                // Đồng bộ ngay trạng thái mới nhất (Hiệu suất Flop, views, followers) vào cache bảng Dàn Profile
+                if (Array.isArray(cachedGpmProfiles)) {
+                    const idx = cachedGpmProfiles.findIndex(item => String(item.gpm_id) === String(data.gpm_id || gpmId));
+                    if (idx !== -1) {
+                        cachedGpmProfiles[idx] = { ...cachedGpmProfiles[idx], ...data };
+                        if (typeof renderGpmProfilesTable === 'function') {
+                            renderGpmProfilesTable();
+                        }
+                    }
+                }
+                if (activeDetailGpmId === gpmId) {
+                    try {
+                        populateProfileDetailData(data);
+                    } catch (err) {
+                        console.warn('Lỗi render chi tiết profile từ API:', err);
+                    }
                 }
             }
         })
@@ -3774,17 +3852,13 @@ function populateProfileDetailData(p) {
             : 'linear-gradient(90deg, #38bdf8, #f59e0b)';
     }
 
-    // 2. Total Views
-    const totalViews = p.total_views || 0;
+    // 2. Total Views (7 ngày gần nhất)
+    const totalViews = Number(p.views_7d !== undefined && p.views_7d !== null ? p.views_7d : (p.total_views || 0)) || 0;
     const viewsEl = document.getElementById('detailTotalViewsVal');
     if (viewsEl) viewsEl.textContent = totalViews.toLocaleString('vi-VN');
     const viewsSubEl = document.getElementById('detailViewsSubtitle');
     if (viewsSubEl) {
-        if (p.views_7d) {
-            viewsSubEl.textContent = `${Number(p.views_7d).toLocaleString('vi-VN')} views (7 ngày gần nhất)`;
-        } else {
-            viewsSubEl.textContent = 'Tổng lượt xem tích lũy';
-        }
+        viewsSubEl.textContent = `${totalViews.toLocaleString('vi-VN')} views (tổng 7 ngày gần nhất)`;
     }
 
     // 3. Chuẩn 10k Beta
@@ -4056,12 +4130,45 @@ function openEditFromDetailModal() {
 
 async function scanDetailProfileFollowers(btn) {
     if (!activeDetailGpmId) return;
-    await scanSingleProfileFollowers(activeDetailGpmId, btn);
-    const updated = (cachedGpmProfiles || []).find(item => String(item.gpm_id) === String(activeDetailGpmId));
-    if (updated) {
+    const targetId = activeDetailGpmId;
+    await scanSingleProfileFollowers(targetId, btn);
+    try {
+        const res = await fetch(`/api/gpm/profiles/${encodeURIComponent(targetId)}?_t=${Date.now()}`);
+        const fresh = await res.json();
+        if (fresh && !fresh.detail) {
+            if (Array.isArray(cachedGpmProfiles)) {
+                const idx = cachedGpmProfiles.findIndex(item => String(item.gpm_id) === String(fresh.gpm_id || targetId));
+                if (idx !== -1) {
+                    cachedGpmProfiles[idx] = { ...cachedGpmProfiles[idx], ...fresh };
+                    if (typeof renderGpmProfilesTable === 'function') {
+                        renderGpmProfilesTable();
+                    }
+                }
+            }
+            if (activeDetailGpmId === targetId) {
+                populateProfileDetailData(fresh);
+            }
+            return;
+        }
+    } catch (_) { }
+    const updated = (cachedGpmProfiles || []).find(item => String(item.gpm_id) === String(targetId));
+    if (updated && activeDetailGpmId === targetId) {
         populateProfileDetailData(updated);
     }
 }
+
+// Tự động phát hiện khi Lịch Quét Định Kỳ chạy ngầm lúc người dùng đang mở sẵn tab Quản Lý Dàn Profile
+let _bgScanWatcher = null;
+function _ensureBackgroundScanWatcher() {
+    if (_bgScanWatcher) return;
+    _bgScanWatcher = setInterval(() => {
+        const tab = document.getElementById('tab-gpm-farm');
+        if (tab && tab.classList.contains('active') && document.visibilityState === 'visible' && !_scanProgressPoller) {
+            checkScanProgress();
+        }
+    }, 4000);
+}
+_ensureBackgroundScanWatcher();
 
 window.openProfileDetailModal = openProfileDetailModal;
 window.closeProfileDetailModal = closeProfileDetailModal;

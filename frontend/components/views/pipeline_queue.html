@@ -19,7 +19,7 @@
                     <i class="fa-solid fa-broom text-cyan"></i> Dọn File Đã Đăng
                 </button>
                 <button class="btn btn-sm btn-secondary" id="btnRefreshPipelineQueue"
-                    onclick="loadPipelineStatus(true)"><i class="fa-solid fa-rotate" id="iconRefreshPipelineQueue"></i>
+                    onclick="loadPipelineStatus(true, this)"><i class="fa-solid fa-rotate" id="iconRefreshPipelineQueue"></i>
                     <span>Làm Mới</span></button>
             </div>
         </div>
@@ -84,8 +84,9 @@
                     data-tooltip="Xuất lịch sử tiến trình video ra file CSV">
                     <i class="fa-solid fa-file-csv"></i> Xuất CSV
                 </button>
-                <button class="btn btn-sm btn-secondary" onclick="loadPipelineStatus()"><i
-                        class="fa-solid fa-rotate"></i> Cập Nhật</button>
+                <button class="btn btn-sm btn-secondary" id="btnUpdatePipelineTable"
+                    onclick="loadPipelineStatus(true, this)"><i class="fa-solid fa-rotate" id="iconUpdatePipelineTable"></i>
+                    <span>Cập Nhật</span></button>
             </div>
         </div>
         <div class="table-responsive mt-3">

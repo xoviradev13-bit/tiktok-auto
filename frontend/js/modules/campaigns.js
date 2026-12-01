@@ -127,24 +127,28 @@ async function clearPipelineQueue(btn) {
 }
 window.clearPipelineQueue = clearPipelineQueue;
 
-async function loadPipelineStatus(isManual = false) {
-    const btn = document.getElementById('btnRefreshPipelineQueue') || (isManual && window.event && window.event.target ? window.event.target.closest('button') : null);
-    const icon = document.getElementById('iconRefreshPipelineQueue') || (btn ? btn.querySelector('i.fa-rotate, i.fa-spin') : null);
+async function loadPipelineStatus(isManual = false, triggerBtn = null) {
+    const btn = triggerBtn || (isManual ? (window.event?.target?.closest?.('button') || document.getElementById('btnRefreshPipelineQueue')) : null);
+    const icon = (btn ? btn.querySelector('i.fa-rotate, i.fa-spin') : null) || document.getElementById('iconRefreshPipelineQueue');
+    const origHtml = (isManual && btn) ? btn.innerHTML : null;
 
     if (isManual) {
         if (btn) {
             btn.disabled = true;
             btn.style.pointerEvents = 'none';
-            btn.style.opacity = '0.7';
+            btn.style.opacity = '0.75';
+            btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Đang Tải...';
+        } else if (icon) {
+            icon.classList.add('fa-spin');
         }
-        if (icon) icon.classList.add('fa-spin');
         if (typeof showToast === 'function') {
             showToast('Đang làm mới tiến trình hàng đợi 4 công đoạn...', 'info');
         }
     }
 
     try {
-        const res = await fetch('/api/pipeline/status');
+        const res = await fetch('/api/pipeline/status?_t=' + Date.now());
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         cachedPipelineVideos = data.recent_pipeline || [];
 
@@ -284,6 +288,7 @@ async function loadPipelineStatus(isManual = false) {
             btn.disabled = false;
             btn.style.pointerEvents = '';
             btn.style.opacity = '';
+            if (origHtml !== null) btn.innerHTML = origHtml;
         }
         if (icon) {
             setTimeout(() => icon.classList.remove('fa-spin'), 400);

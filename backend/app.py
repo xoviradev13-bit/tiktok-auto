@@ -953,6 +953,25 @@ def sync_gpm_profiles():
         logger.exception(f"Lỗi sync_gpm_profiles: {e}")
         return JSONResponse(status_code=500, content={"status": "error", "detail": f"Lỗi đồng bộ profiles: {str(e)}"})
 
+def _normalize_profile_flop_fields(profile: Dict[str, Any]) -> None:
+    """Chuẩn hóa đồng nhất các trường flop / view từ bảng gpm_profiles cho cả list và detail."""
+    profile["flop_status"] = (profile.get("flop_status") or "new").strip().lower()
+    profile["is_breakout"] = bool(profile.get("is_breakout") or 0)
+    profile["flop_recovering"] = bool(profile.get("flop_recovering") or 0)
+    profile["flop_since"] = profile.get("flop_since") or ""
+    profile["flop_median_views"] = float(profile.get("flop_median_views") or 0.0)
+    profile["median_views"] = profile["flop_median_views"]
+    raw_win = profile.get("flop_window_views")
+    if isinstance(raw_win, list):
+        profile["flop_window_views"] = raw_win
+    else:
+        try:
+            parsed = json.loads(raw_win or "[]")
+            profile["flop_window_views"] = parsed if isinstance(parsed, list) else []
+        except Exception:
+            profile["flop_window_views"] = []
+
+
 @app.get("/api/gpm/profiles")
 def list_gpm_profiles():
     conn = get_connection()
@@ -978,6 +997,7 @@ def list_gpm_profiles():
         cursor.execute("""
             SELECT gpm_profile_id,
                    COUNT(*) as total_posts,
+                   COALESCE(SUM(views_count), 0) as sum_views,
                    COALESCE(AVG(views_count), 0) as avg_views,
                    COALESCE(MAX(views_count), 0) as max_views
             FROM profile_videos
@@ -992,6 +1012,7 @@ def list_gpm_profiles():
         cursor.execute("""
             SELECT gpm_profile_id,
                    COUNT(*) as total_posts,
+                   COALESCE(SUM(views_count), 0) as sum_views,
                    COALESCE(AVG(views_count), 0) as avg_views,
                    COALESCE(MAX(views_count), 0) as max_views
             FROM upload_tasks
@@ -1029,6 +1050,8 @@ def list_gpm_profiles():
                 })
     except Exception:
         pass
+    finally:
+        conn.close()
 
     # Nhóm: Phục hồi và ánh xạ tên nhóm từ GPM API nếu group_name chưa có hoặc là UUID
     group_map = {}
@@ -1038,7 +1061,7 @@ def list_gpm_profiles():
     except Exception:
         pass
 
-    db_updated = False
+    group_name_updates = []
     for r in rows:
         pid = r.get("id")
         p_stat = pv_stats.get(pid) or ut_stats.get(pid, {})
@@ -1047,15 +1070,7 @@ def list_gpm_profiles():
         r["max_views"] = p_stat.get("max_views", 0)
 
         # Đọc trực tiếp từ DB (Write path đã tính toán chuẩn xác và lưu lại)
-        r["flop_status"] = (r.get("flop_status") or "new").strip().lower()
-        r["is_breakout"] = bool(r.get("is_breakout") or 0)
-        r["flop_recovering"] = bool(r.get("flop_recovering") or 0)
-        r["flop_since"] = r.get("flop_since") or ""
-        r["flop_median_views"] = float(r.get("flop_median_views") or 0.0)
-        try:
-            r["flop_window_views"] = json.loads(r.get("flop_window_views") or "[]")
-        except Exception:
-            r["flop_window_views"] = []
+        _normalize_profile_flop_fields(r)
 
         # Campaign info
         matched_camps = camp_by_profile_id.get(str(pid), []) + camp_by_profile_id.get(str(r.get("gpm_id", "")), [])
@@ -1089,21 +1104,27 @@ def list_gpm_profiles():
 
         r["group_name"] = final_gname
         r["total_views"] = int(r.get("total_views") or 0)
+        r["views_7d"] = r["total_views"]
 
         if final_gname and (not raw_gname or is_uuid_name):
-            try:
-                cursor.execute("UPDATE gpm_profiles SET group_name = ? WHERE gpm_id = ?", (final_gname, r.get("gpm_id")))
-                db_updated = True
-            except Exception:
-                pass
+            group_name_updates.append((final_gname, r.get("gpm_id")))
 
-    if db_updated:
+    if group_name_updates:
+        w_conn = None
         try:
-            conn.commit()
+            w_conn = get_connection()
+            w_cur = w_conn.cursor()
+            w_cur.executemany("UPDATE gpm_profiles SET group_name = ? WHERE gpm_id = ?", group_name_updates)
+            w_conn.commit()
         except Exception:
             pass
+        finally:
+            if w_conn is not None:
+                try:
+                    w_conn.close()
+                except Exception:
+                    pass
 
-    conn.close()
     return rows
 
 @app.get("/api/gpm/profiles/{gpm_id}")
@@ -1162,22 +1183,32 @@ def get_gpm_profile_detail(gpm_id: str):
     profile["campaign_name"] = ", ".join(profile["campaign_names"]) if profile["campaign_names"] else manual_camp
     profile["group_name"] = (profile.get("group_name") or profile.get("group_id") or "").strip()
     profile["total_views"] = int(profile.get("total_views") or 0)
-    profile["median_views"] = float(profile.get("flop_median_views") or 0.0)
+    profile["views_7d"] = profile["total_views"]
+    _normalize_profile_flop_fields(profile)
     profile["has_cookie"] = bool(profile.get("sec_uid"))
 
     # Đếm số video đã đăng thành công qua App (upload_tasks completed)
     try:
-        cursor.execute("SELECT COUNT(*) as cnt FROM upload_tasks WHERE gpm_profile_id = ? AND status = 'completed'", (pid,))
+        cursor.execute("""
+            SELECT COUNT(*) as total_posts,
+                   COALESCE(AVG(views_count), 0) as avg_views,
+                   COALESCE(MAX(views_count), 0) as max_views
+            FROM upload_tasks
+            WHERE gpm_profile_id = ? AND status = 'completed'
+        """, (pid,))
         row_ut = cursor.fetchone()
-        profile["app_uploaded_count"] = int(row_ut["cnt"] or 0) if row_ut else 0
+        ut_posts = int(row_ut["total_posts"] or 0) if row_ut else 0
+        ut_avg_views = round(row_ut["avg_views"] or 0.0, 1) if row_ut else 0.0
+        ut_max_views = int(row_ut["max_views"] or 0) if row_ut else 0
+        profile["app_uploaded_count"] = ut_posts
     except Exception:
+        ut_posts, ut_avg_views, ut_max_views = 0, 0.0, 0
         profile["app_uploaded_count"] = 0
 
-    # Thống kê video thực tế trên kênh TikTok (profile_videos)
+    # Thống kê video thực tế trên kênh TikTok (profile_videos, fallback sang upload_tasks như list_gpm_profiles)
     try:
         cursor.execute("""
             SELECT COUNT(*) as total_posts,
-                   COALESCE(SUM(views_count), 0) as sum_views,
                    COALESCE(AVG(views_count), 0) as avg_views,
                    COALESCE(MAX(views_count), 0) as max_views
             FROM profile_videos
@@ -1185,21 +1216,21 @@ def get_gpm_profile_detail(gpm_id: str):
         """, (pid,))
         pv_s = cursor.fetchone()
         total_posts = int(pv_s["total_posts"] or 0) if pv_s else 0
-        sum_views = int(pv_s["sum_views"] or 0) if pv_s else 0
         avg_views = round(pv_s["avg_views"] or 0.0, 1) if pv_s else 0.0
         max_views = int(pv_s["max_views"] or 0) if pv_s else 0
+
+        if total_posts == 0 and ut_posts > 0:
+            total_posts, avg_views, max_views = ut_posts, ut_avg_views, ut_max_views
 
         profile["tiktok_video_count"] = total_posts
         profile["total_posts"] = total_posts
         profile["avg_views"] = avg_views
         profile["max_views"] = max_views
-        if profile["total_views"] == 0 and sum_views > 0:
-            profile["total_views"] = sum_views
     except Exception:
-        profile["tiktok_video_count"] = 0
-        profile["total_posts"] = 0
-        profile["avg_views"] = 0.0
-        profile["max_views"] = 0
+        profile["tiktok_video_count"] = ut_posts
+        profile["total_posts"] = ut_posts
+        profile["avg_views"] = ut_avg_views
+        profile["max_views"] = ut_max_views
 
     # Recent published videos
     try:
@@ -3765,178 +3796,277 @@ def download_video(req: DownloadVideoRequest, bg_tasks: BackgroundTasks):
         return {"status": "success", "video": result}
 
 _last_local_video_sync_time = 0
+_video_sync_lock = threading.Lock()
 
 def sync_local_videos_with_db(force: bool = False):
     """
     Đồng bộ 2 chiều giữa thư mục đĩa (data/downloads, data/rendered) và SQLite:
     1. Tự động xóa các bản ghi video đã bị xóa file khỏi ổ đĩa
     2. Tự động phát hiện và lập chỉ mục các file video được thêm/chép thủ công vào thư mục
+
+    Thiết kế tách biệt pha Đọc DB -> Quét đĩa/FFprobe (không giữ lock DB) -> Ghi DB ngắn gọn
+    để tránh giữ transaction SQLite khi đang chạy tác vụ ổ đĩa/I/O gây lỗi 'database is locked'.
     """
     global _last_local_video_sync_time
-    now = time.time()
-    if not force and (now - _last_local_video_sync_time) < 8.0:
-        return
-    _last_local_video_sync_time = now
-    from backend.config import DOWNLOADS_DIR, RENDERED_DIR
-    from backend.modules.video_core.hardware_accel import get_ffmpeg_binary
-    import re, subprocess, hashlib
+    if not force:
+        if (time.time() - _last_local_video_sync_time) < 8.0:
+            return
+        if not _video_sync_lock.acquire(blocking=False):
+            return
+    else:
+        _video_sync_lock.acquire()
 
-    def _probe_duration(p):
-        try:
-            bin_path = get_ffmpeg_binary()
-            cflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-            res = subprocess.run([bin_path, "-i", str(p)], capture_output=True, text=True, errors="replace", timeout=8, creationflags=cflags)
-            m = re.search(r"Duration:\s*(\d+):(\d+):(\d+\.\d+)", res.stderr)
-            if m:
-                return round(int(m.group(1))*3600 + int(m.group(2))*60 + float(m.group(3)), 1)
-        except Exception:
-            pass
-        return 65.0
-
-    conn = get_connection()
-    cursor = conn.cursor()
-
-    # 1. Quét và dọn dẹp các bản ghi trong DB mà file trên đĩa đã bị xóa
-    cursor.execute("SELECT * FROM videos")
-    existing_rows = [dict(r) for r in cursor.fetchall()]
-
-    # Tối ưu hóa hiệu năng cao cho hàng ngàn video: Quét thư mục đĩa một lần duy nhất (Single-pass scan)
-    rendered_filenames = set()
-    for d in [RENDERED_DIR, Path("data/test_renders")]:
-        if d.exists():
-            try:
-                for root, _, files in os.walk(d):
-                    for f in files:
-                        if f.lower().endswith(".mp4"):
-                            rendered_filenames.add(f)
-            except Exception:
-                pass
-
-    for r in existing_rows:
-        has_raw = bool(r.get("download_path") and os.path.exists(r["download_path"]))
-        has_ren = bool(r.get("rendered_path") and os.path.exists(r["rendered_path"]))
-        vid_id = r.get("yt_video_id") or ""
-
-        # Luôn đảm bảo yt_video_id được ghi nhận vào download_history vĩnh viễn (chống tải trùng khi xóa file)
-        if vid_id:
-            try:
-                cursor.execute("""
-                    INSERT OR IGNORE INTO download_history (yt_video_id, channel_id, title)
-                    VALUES (?, ?, ?)
-                """, (vid_id, r.get("channel_id") or "", r.get("title") or ""))
-            except Exception:
-                pass
-
-        # Kiểm tra thêm part renders qua bộ đệm tên file (O(1) thay vì O(N) disk I/O)
-        any_parts = False
-        if vid_id:
-            any_parts = any(vid_id in fn for fn in rendered_filenames)
-            if not any_parts and r.get("rendered_path"):
-                p_dir = Path(r["rendered_path"]).parent
-                if p_dir.exists() and any(p_dir.glob(f"*{vid_id}*.mp4")):
-                    any_parts = True
-
-        if not has_raw and not has_ren and not any_parts:
-            # File đã bị xóa hoàn toàn khỏi thư mục đĩa (do chính sách dọn dẹp hoặc xóa thủ công)
-            cursor.execute("SELECT COUNT(*) FROM upload_tasks WHERE video_id = ?", (r["id"],))
-            has_tasks = cursor.fetchone()[0] > 0
-            is_uploaded = (r.get("status") or "").lower() in ("uploaded", "published")
-
-            if is_uploaded or has_tasks:
-                # Video đã được đăng lên TikTok hoặc có lịch sử tác vụ upload:
-                # BẢO TỒN NGUYÊN VẸN bản ghi trong videos & upload_tasks để hiển thị lịch sử và chống trùng lặp vĩnh viễn!
-                if r.get("download_path") or r.get("rendered_path"):
-                    cursor.execute("UPDATE videos SET download_path = NULL, rendered_path = NULL WHERE id = ?", (r["id"],))
-            else:
-                # Chỉ xóa bản ghi video nháp chưa bao giờ upload nếu file trên đĩa bị xóa thủ công
-                cursor.execute("DELETE FROM videos WHERE id = ?", (r["id"],))
-                cursor.execute("DELETE FROM upload_tasks WHERE video_id = ?", (r["id"],))
-        else:
-            if not has_raw and r.get("download_path"):
-                cursor.execute("UPDATE videos SET download_path = NULL WHERE id = ?", (r["id"],))
-            if not has_ren and r.get("rendered_path") and not any_parts:
-                cursor.execute("UPDATE videos SET rendered_path = NULL WHERE id = ?", (r["id"],))
-
-    conn.commit()
-
-    # 2. Quét các file video mới được thêm/chép thủ công vào data/downloads
-    known_paths = set()
-    known_vid_ids = set()
-    cursor.execute("SELECT id, yt_video_id, download_path, rendered_path FROM videos")
-    for r in cursor.fetchall():
-        if r["download_path"]:
-            known_paths.add(os.path.abspath(r["download_path"]))
-        if r["rendered_path"]:
-            known_paths.add(os.path.abspath(r["rendered_path"]))
-        if r["yt_video_id"]:
-            known_vid_ids.add(r["yt_video_id"])
-
-    # Quét DOWNLOADS_DIR và mọi thư mục tải tùy chỉnh được cấu hình ở kênh/chiến dịch
-    scan_download_dirs = [DOWNLOADS_DIR]
     try:
-        cursor.execute("SELECT DISTINCT download_dir FROM channels WHERE download_dir IS NOT NULL AND download_dir != ''")
-        for row in cursor.fetchall():
-            p = Path(row[0])
+        if not force and (time.time() - _last_local_video_sync_time) < 8.0:
+            return
+        _last_local_video_sync_time = time.time()
+
+        from backend.config import DOWNLOADS_DIR, RENDERED_DIR
+        from backend.modules.video_core.hardware_accel import get_ffmpeg_binary
+        import re, subprocess, hashlib
+
+        def _probe_duration(p):
+            try:
+                bin_path = get_ffmpeg_binary()
+                cflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+                res = subprocess.run([bin_path, "-i", str(p)], capture_output=True, text=True, errors="replace", timeout=8, creationflags=cflags)
+                m = re.search(r"Duration:\s*(\d+):(\d+):(\d+\.\d+)", res.stderr)
+                if m:
+                    return round(int(m.group(1))*3600 + int(m.group(2))*60 + float(m.group(3)), 1)
+            except Exception:
+                pass
+            return 65.0
+
+        # Pha 1 (Read-only ngắn): Nạp snapshot DB và đóng connection ngay trước khi đụng vào ổ đĩa
+        conn = get_connection()
+        try:
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM videos")
+            existing_rows = [dict(r) for r in cursor.fetchall()]
+
+            cursor.execute("SELECT DISTINCT video_id FROM upload_tasks WHERE video_id IS NOT NULL")
+            video_ids_with_tasks = {r[0] for r in cursor.fetchall()}
+
+            custom_dl_dirs = []
+            custom_ren_dirs = []
+            direct_dl_setting = ""
+            try:
+                cursor.execute("SELECT DISTINCT download_dir FROM channels WHERE download_dir IS NOT NULL AND download_dir != ''")
+                custom_dl_dirs.extend([row[0] for row in cursor.fetchall()])
+                cursor.execute("SELECT DISTINCT download_dir FROM campaigns WHERE download_dir IS NOT NULL AND download_dir != ''")
+                custom_dl_dirs.extend([row[0] for row in cursor.fetchall()])
+                cursor.execute("SELECT value FROM settings WHERE key = 'direct_download_dir'")
+                s_row = cursor.fetchone()
+                if s_row and s_row[0] and s_row[0].strip():
+                    direct_dl_setting = s_row[0].strip()
+                cursor.execute("SELECT DISTINCT render_dir FROM channels WHERE render_dir IS NOT NULL AND render_dir != ''")
+                custom_ren_dirs.extend([row[0] for row in cursor.fetchall()])
+                cursor.execute("SELECT DISTINCT render_dir FROM campaigns WHERE render_dir IS NOT NULL AND render_dir != ''")
+                custom_ren_dirs.extend([row[0] for row in cursor.fetchall()])
+            except Exception:
+                pass
+        finally:
+            conn.close()
+
+        # Pha 2 (Thuần I/O ổ đĩa, KHÔNG giữ kết nối DB): Quét file và tính danh sách cần cập nhật
+        rendered_filenames = set()
+        for d in [RENDERED_DIR, Path("data/test_renders")]:
+            if d.exists():
+                try:
+                    for root, _, files in os.walk(d):
+                        for f in files:
+                            if f.lower().endswith(".mp4"):
+                                rendered_filenames.add(f)
+                except Exception:
+                    pass
+
+        history_inserts = []
+        clear_both_ids = []
+        delete_ids = []
+        clear_raw_ids = []
+        clear_ren_ids = []
+
+        for r in existing_rows:
+            has_raw = bool(r.get("download_path") and os.path.exists(r["download_path"]))
+            has_ren = bool(r.get("rendered_path") and os.path.exists(r["rendered_path"]))
+            vid_id = r.get("yt_video_id") or ""
+
+            # Luôn đảm bảo yt_video_id được ghi nhận vào download_history vĩnh viễn (chống tải trùng khi xóa file)
+            if vid_id:
+                history_inserts.append((vid_id, r.get("channel_id") or "", r.get("title") or ""))
+
+            # Kiểm tra thêm part renders qua bộ đệm tên file (O(1) thay vì O(N) disk I/O)
+            any_parts = False
+            if vid_id:
+                any_parts = any(vid_id in fn for fn in rendered_filenames)
+                if not any_parts and r.get("rendered_path"):
+                    p_dir = Path(r["rendered_path"]).parent
+                    if p_dir.exists() and any(p_dir.glob(f"*{vid_id}*.mp4")):
+                        any_parts = True
+
+            if not has_raw and not has_ren and not any_parts:
+                has_tasks = r["id"] in video_ids_with_tasks
+                is_uploaded = (r.get("status") or "").lower() in ("uploaded", "published")
+                if is_uploaded or has_tasks:
+                    # BẢO TỒN NGUYÊN VẸN bản ghi trong videos & upload_tasks để hiển thị lịch sử và chống trùng lặp vĩnh viễn!
+                    if r.get("download_path") or r.get("rendered_path"):
+                        clear_both_ids.append((r["id"],))
+                        r["download_path"] = None
+                        r["rendered_path"] = None
+                else:
+                    delete_ids.append((r["id"],))
+                    r["_deleted"] = True
+            else:
+                if not has_raw and r.get("download_path"):
+                    clear_raw_ids.append((r["id"],))
+                    r["download_path"] = None
+                if not has_ren and r.get("rendered_path") and not any_parts:
+                    clear_ren_ids.append((r["id"],))
+                    r["rendered_path"] = None
+
+        # Pha 3 (Write transaction ngắn, batch xong commit & đóng ngay)
+        if history_inserts or clear_both_ids or delete_ids or clear_raw_ids or clear_ren_ids:
+            conn = get_connection()
+            try:
+                cursor = conn.cursor()
+                if history_inserts:
+                    try:
+                        cursor.executemany("""
+                            INSERT OR IGNORE INTO download_history (yt_video_id, channel_id, title)
+                            VALUES (?, ?, ?)
+                        """, history_inserts)
+                    except Exception:
+                        pass
+                if clear_both_ids:
+                    cursor.executemany("UPDATE videos SET download_path = NULL, rendered_path = NULL WHERE id = ?", clear_both_ids)
+                if delete_ids:
+                    cursor.executemany("DELETE FROM videos WHERE id = ?", delete_ids)
+                    cursor.executemany("DELETE FROM upload_tasks WHERE video_id = ?", delete_ids)
+                if clear_raw_ids:
+                    cursor.executemany("UPDATE videos SET download_path = NULL WHERE id = ?", clear_raw_ids)
+                if clear_ren_ids:
+                    cursor.executemany("UPDATE videos SET rendered_path = NULL WHERE id = ?", clear_ren_ids)
+                conn.commit()
+            finally:
+                conn.close()
+
+        # Pha 4 (Thuần I/O ổ đĩa + ffprobe, KHÔNG giữ kết nối DB): Quét file mới tải và file đã render
+        known_paths = set()
+        known_vid_ids = set()
+        rendered_path_by_vid = {}
+        scan_download_dirs = [DOWNLOADS_DIR]
+
+        for r in existing_rows:
+            if r.get("_deleted"):
+                continue
+            if r.get("download_path"):
+                known_paths.add(os.path.abspath(r["download_path"]))
+                try:
+                    p_parent = Path(r["download_path"]).parent
+                    if p_parent.exists() and p_parent not in scan_download_dirs:
+                        scan_download_dirs.append(p_parent)
+                except Exception:
+                    pass
+            if r.get("rendered_path"):
+                known_paths.add(os.path.abspath(r["rendered_path"]))
+            if r.get("yt_video_id"):
+                known_vid_ids.add(r["yt_video_id"])
+                rendered_path_by_vid[r["yt_video_id"]] = r.get("rendered_path")
+
+        for raw_dir in custom_dl_dirs:
+            p = Path(raw_dir)
             if p not in scan_download_dirs:
                 scan_download_dirs.append(p)
-        cursor.execute("SELECT DISTINCT download_dir FROM campaigns WHERE download_dir IS NOT NULL AND download_dir != ''")
-        for row in cursor.fetchall():
-            p = Path(row[0])
-            if p not in scan_download_dirs:
-                scan_download_dirs.append(p)
-        cursor.execute("SELECT value FROM settings WHERE key = 'direct_download_dir'")
-        s_row = cursor.fetchone()
-        if s_row and s_row[0] and s_row[0].strip():
-            p_s = Path(s_row[0].strip())
+        if direct_dl_setting:
+            p_s = Path(direct_dl_setting)
             if p_s not in scan_download_dirs:
                 scan_download_dirs.append(p_s)
-        cursor.execute("SELECT DISTINCT download_path FROM videos WHERE download_path IS NOT NULL AND download_path != ''")
-        for row in cursor.fetchall():
-            try:
-                p_parent = Path(row[0]).parent
-                if p_parent.exists() and p_parent not in scan_download_dirs:
-                    scan_download_dirs.append(p_parent)
-            except Exception:
-                pass
-    except Exception:
-        pass
 
-    for d_dir in scan_download_dirs:
-        if d_dir.exists():
-            for ext in ["*.mp4", "*.mkv", "*.webm", "*.mov"]:
-                for f in d_dir.rglob(ext):
-                    abs_f = os.path.abspath(str(f))
-                    if abs_f in known_paths:
-                        continue
+        dl_path_updates = []
+        dl_upserts = []
+        need_direct_links_normalize = False
 
-                    fname = f.name
-                    vid_m = re.search(r'\[([a-zA-Z0-9_-]{11})\]', fname)
-                    if vid_m:
-                        v_id = vid_m.group(1)
-                    else:
-                        v_id = f"local_{hashlib.md5(fname.encode('utf-8', errors='ignore')).hexdigest()[:8]}"
+        for d_dir in scan_download_dirs:
+            if d_dir.exists():
+                for ext in ["*.mp4", "*.mkv", "*.webm", "*.mov"]:
+                    for f in d_dir.rglob(ext):
+                        abs_f = os.path.abspath(str(f))
+                        if abs_f in known_paths:
+                            continue
 
-                    if v_id in known_vid_ids:
-                        cursor.execute("UPDATE videos SET download_path = ? WHERE yt_video_id = ?", (str(f), v_id))
-                        known_paths.add(abs_f)
-                        continue
-
-                    clean_title = re.sub(r'\[[a-zA-Z0-9_-]{11}\]', '', fname)
-                    ch_m = re.match(r'^\[(.*?)\]_(.*)', clean_title)
-                    ch_name = ""
-                    if ch_m:
-                        ch_name = ch_m.group(1).strip()
-                        clean_title = ch_m.group(2).strip()
-                    clean_title = Path(clean_title).stem.strip() or fname
-
-                    if not ch_name:
-                        if f.parent.name and f.parent != d_dir:
-                            ch_name = f.parent.name
+                        fname = f.name
+                        vid_m = re.search(r'\[([a-zA-Z0-9_-]{11})\]', fname)
+                        if vid_m:
+                            v_id = vid_m.group(1)
                         else:
-                            ch_name = "Direct Links"
+                            v_id = f"local_{hashlib.md5(fname.encode('utf-8', errors='ignore')).hexdigest()[:8]}"
 
-                    duration = _probe_duration(f)
+                        if v_id in known_vid_ids:
+                            dl_path_updates.append((str(f), v_id))
+                            known_paths.add(abs_f)
+                            if "Direct Links" in str(f):
+                                need_direct_links_normalize = True
+                            continue
 
+                        clean_title = re.sub(r'\[[a-zA-Z0-9_-]{11}\]', '', fname)
+                        ch_m = re.match(r'^\[(.*?)\]_(.*)', clean_title)
+                        ch_name = ""
+                        if ch_m:
+                            ch_name = ch_m.group(1).strip()
+                            clean_title = ch_m.group(2).strip()
+                        clean_title = Path(clean_title).stem.strip() or fname
+
+                        if not ch_name:
+                            if f.parent.name and f.parent != d_dir:
+                                ch_name = f.parent.name
+                            else:
+                                ch_name = "Direct Links"
+
+                        duration = _probe_duration(f)
+                        dl_upserts.append((ch_name, v_id, clean_title, duration, str(f)))
+                        if "Direct Links" in str(f):
+                            need_direct_links_normalize = True
+                        known_paths.add(abs_f)
+                        known_vid_ids.add(v_id)
+
+        if any((not r.get("_deleted")) and (r.get("channel_id") in (None, "", "LOCAL")) and "Direct Links" in (r.get("download_path") or "") for r in existing_rows):
+            need_direct_links_normalize = True
+
+        # Quét RENDERED_DIR, data/test_renders và mọi thư mục render tùy chỉnh của kênh/chiến dịch
+        scan_rendered_dirs = [RENDERED_DIR, Path("data/test_renders")]
+        for raw_rdir in custom_ren_dirs:
+            p = Path(raw_rdir)
+            if p not in scan_rendered_dirs:
+                scan_rendered_dirs.append(p)
+
+        rendered_updates = []
+        for d in scan_rendered_dirs:
+            if d.exists():
+                for f in d.rglob("*.mp4"):
+                    fname = f.name
+                    v_id = None
+                    for known_id in known_vid_ids:
+                        if known_id and len(known_id) >= 6 and known_id in fname:
+                            v_id = known_id
+                            break
+                    if not v_id:
+                        vid_m = re.search(r'\[([a-zA-Z0-9_-]{11})\]|_([a-zA-Z0-9_-]{11})(?:_Part|_Var|\.mp4)', fname)
+                        if vid_m:
+                            v_id = vid_m.group(1) or vid_m.group(2)
+                    if v_id and v_id in known_vid_ids:
+                        cur_ren = rendered_path_by_vid.get(v_id)
+                        if not cur_ren or not os.path.exists(cur_ren):
+                            rendered_updates.append((str(f), v_id))
+                            rendered_path_by_vid[v_id] = str(f)
+
+        # Pha 5 (Write transaction ngắn, chỉ mở DB nếu thực sự có dữ liệu cần ghi)
+        if dl_path_updates or dl_upserts or need_direct_links_normalize or rendered_updates:
+            conn = get_connection()
+            try:
+                cursor = conn.cursor()
+                if dl_path_updates:
+                    cursor.executemany("UPDATE videos SET download_path = ? WHERE yt_video_id = ?", dl_path_updates)
+                for ch_name, v_id, clean_title, duration, f_str in dl_upserts:
                     try:
                         cursor.execute("""
                             INSERT INTO videos (channel_id, yt_video_id, title, duration, download_path, status, created_at)
@@ -3944,64 +4074,33 @@ def sync_local_videos_with_db(force: bool = False):
                             ON CONFLICT(yt_video_id) DO UPDATE SET 
                                 download_path = excluded.download_path,
                                 status = CASE WHEN videos.status = 'error' THEN 'downloaded' ELSE videos.status END
-                        """, (ch_name, v_id, clean_title, duration, str(f)))
+                        """, (ch_name, v_id, clean_title, duration, f_str))
                     except Exception:
                         try:
-                            cursor.execute("UPDATE videos SET download_path = ? WHERE yt_video_id = ?", (str(f), v_id))
+                            cursor.execute("UPDATE videos SET download_path = ? WHERE yt_video_id = ?", (f_str, v_id))
                         except Exception:
                             pass
-                    known_paths.add(abs_f)
-                    known_vid_ids.add(v_id)
-
-    try:
-        cursor.execute("""
-        UPDATE videos 
-        SET channel_id = 'Direct Links' 
-        WHERE (channel_id IS NULL OR channel_id = '' OR channel_id = 'LOCAL') 
-        AND download_path LIKE '%Direct Links%'
-        """)
-        conn.commit()
-    except Exception:
-        pass
-
-    # Quét RENDERED_DIR, data/test_renders và mọi thư mục render tùy chỉnh của kênh/chiến dịch
-    scan_rendered_dirs = [RENDERED_DIR, Path("data/test_renders")]
-    try:
-        cursor.execute("SELECT DISTINCT render_dir FROM channels WHERE render_dir IS NOT NULL AND render_dir != ''")
-        for row in cursor.fetchall():
-            p = Path(row[0])
-            if p not in scan_rendered_dirs:
-                scan_rendered_dirs.append(p)
-        cursor.execute("SELECT DISTINCT render_dir FROM campaigns WHERE render_dir IS NOT NULL AND render_dir != ''")
-        for row in cursor.fetchall():
-            p = Path(row[0])
-            if p not in scan_rendered_dirs:
-                scan_rendered_dirs.append(p)
-    except Exception:
-        pass
-
-    for d in scan_rendered_dirs:
-        if d.exists():
-            for f in d.rglob("*.mp4"):
-                abs_f = os.path.abspath(str(f))
-                fname = f.name
-                v_id = None
-                for known_id in known_vid_ids:
-                    if known_id and len(known_id) >= 6 and known_id in fname:
-                        v_id = known_id
-                        break
-                if not v_id:
-                    vid_m = re.search(r'\[([a-zA-Z0-9_-]{11})\]|_([a-zA-Z0-9_-]{11})(?:_Part|_Var|\.mp4)', fname)
-                    if vid_m:
-                        v_id = vid_m.group(1) or vid_m.group(2)
-                if v_id and v_id in known_vid_ids:
-                    cursor.execute("SELECT rendered_path FROM videos WHERE yt_video_id = ?", (v_id,))
-                    r_row = cursor.fetchone()
-                    if not r_row or not r_row["rendered_path"] or not os.path.exists(r_row["rendered_path"]):
-                        cursor.execute("UPDATE videos SET rendered_path = ?, status = 'rendered' WHERE yt_video_id = ?", (str(f), v_id))
-
-    conn.commit()
-    conn.close()
+                if need_direct_links_normalize:
+                    try:
+                        cursor.execute("""
+                        UPDATE videos 
+                        SET channel_id = 'Direct Links' 
+                        WHERE (channel_id IS NULL OR channel_id = '' OR channel_id = 'LOCAL') 
+                        AND download_path LIKE '%Direct Links%'
+                        """)
+                    except Exception:
+                        pass
+                if rendered_updates:
+                    cursor.executemany(
+                        "UPDATE videos SET rendered_path = ?, status = 'rendered' WHERE yt_video_id = ?",
+                        rendered_updates
+                    )
+                conn.commit()
+            finally:
+                conn.close()
+    finally:
+        _last_local_video_sync_time = time.time()
+        _video_sync_lock.release()
 
 @app.post("/api/video/sync")
 def sync_videos():

@@ -3,6 +3,8 @@ import json
 import queue
 import threading
 import atexit
+import time
+import random
 from datetime import datetime
 from typing import Dict, Any, List, Optional
 from backend.config import DB_PATH
@@ -10,6 +12,67 @@ from backend.config import DB_PATH
 _log_queue = queue.Queue(maxsize=20000)
 _log_worker_started = False
 _log_worker_lock = threading.Lock()
+
+
+def _is_sqlite_locked_error(exc: Exception) -> bool:
+    """Nhận diện lỗi khóa DB tạm thời của SQLite (SQLITE_BUSY / database is locked)"""
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    msg = str(exc).lower()
+    return ("locked" in msg) or ("busy" in msg)
+
+
+def _run_with_lock_retry(fn, *, max_attempts: int = 12, base_delay: float = 0.04, max_delay: float = 1.2):
+    """Thực thi thao tác SQLite với cơ chế retry + jittered exponential backoff khi DB bận"""
+    last_exc = None
+    for attempt in range(max_attempts):
+        try:
+            return fn()
+        except sqlite3.OperationalError as exc:
+            if not _is_sqlite_locked_error(exc) or attempt >= (max_attempts - 1):
+                raise
+            last_exc = exc
+            delay = min(max_delay, base_delay * (1.55 ** attempt)) * (0.7 + 0.6 * random.random())
+            time.sleep(delay)
+    raise last_exc
+
+
+class _ResilientCursor(sqlite3.Cursor):
+    """Cursor SQLite tự động thử lại khi gặp SQLITE_BUSY / database is locked"""
+
+    def execute(self, sql, parameters=()):
+        if parameters is None or parameters == ():
+            return _run_with_lock_retry(lambda: super(_ResilientCursor, self).execute(sql))
+        return _run_with_lock_retry(lambda: super(_ResilientCursor, self).execute(sql, parameters))
+
+    def executemany(self, sql, seq_of_parameters):
+        params_list = list(seq_of_parameters)
+        return _run_with_lock_retry(lambda: super(_ResilientCursor, self).executemany(sql, params_list))
+
+    def executescript(self, sql_script):
+        return _run_with_lock_retry(lambda: super(_ResilientCursor, self).executescript(sql_script))
+
+
+class _ResilientConnection(sqlite3.Connection):
+    """Connection SQLite WAL với IMMEDIATE write locking & auto-retry khi đa luồng tranh chấp"""
+
+    def cursor(self, factory=None):
+        return super().cursor(factory or _ResilientCursor)
+
+    def execute(self, sql, parameters=()):
+        if parameters is None or parameters == ():
+            return _run_with_lock_retry(lambda: super(_ResilientConnection, self).execute(sql))
+        return _run_with_lock_retry(lambda: super(_ResilientConnection, self).execute(sql, parameters))
+
+    def executemany(self, sql, seq_of_parameters):
+        params_list = list(seq_of_parameters)
+        return _run_with_lock_retry(lambda: super(_ResilientConnection, self).executemany(sql, params_list))
+
+    def executescript(self, sql_script):
+        return _run_with_lock_retry(lambda: super(_ResilientConnection, self).executescript(sql_script))
+
+    def commit(self):
+        return _run_with_lock_retry(lambda: super(_ResilientConnection, self).commit())
 
 def _log_worker_loop():
     while True:
@@ -38,23 +101,39 @@ def _log_worker_loop():
                 campaign_rows.append((it[1], it[2], it[3], it[4], it[5], it[6]))
                 system_rows.append((it[2], f"[Chiến dịch #{it[1]}] {it[4]}", it[5], it[6]))
 
-        try:
-            conn = get_connection()
-            cursor = conn.cursor()
-            if system_rows:
-                cursor.executemany(
-                    "INSERT INTO system_logs (level, message, details, created_at) VALUES (?, ?, ?, ?)",
-                    system_rows
-                )
-            if campaign_rows:
-                cursor.executemany(
-                    "INSERT INTO campaign_logs (campaign_id, level, action, message, details, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                    campaign_rows
-                )
-            conn.commit()
-            conn.close()
-        except Exception as e:
-            print(f"[ASYNC LOG BATCH ERROR] {e}")
+        last_err = None
+        for attempt in range(3):
+            conn = None
+            try:
+                conn = get_connection()
+                cursor = conn.cursor()
+                if system_rows:
+                    cursor.executemany(
+                        "INSERT INTO system_logs (level, message, details, created_at) VALUES (?, ?, ?, ?)",
+                        system_rows
+                    )
+                if campaign_rows:
+                    cursor.executemany(
+                        "INSERT INTO campaign_logs (campaign_id, level, action, message, details, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                        campaign_rows
+                    )
+                conn.commit()
+                last_err = None
+                break
+            except Exception as e:
+                last_err = e
+                if _is_sqlite_locked_error(e) and attempt < 2:
+                    time.sleep(0.2 * (attempt + 1))
+                    continue
+                break
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+        if last_err is not None:
+            print(f"[ASYNC LOG BATCH ERROR] {last_err}")
 
 def _ensure_log_worker_started():
     global _log_worker_started
@@ -85,6 +164,7 @@ def flush_logs():
         elif t == 'camp':
             campaign_rows.append((it[1], it[2], it[3], it[4], it[5], it[6]))
             system_rows.append((it[2], f"[Chiến dịch #{it[1]}] {it[4]}", it[5], it[6]))
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -99,24 +179,38 @@ def flush_logs():
                 campaign_rows
             )
         conn.commit()
-        conn.close()
     except Exception:
         pass
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 atexit.register(flush_logs)
 
 def get_connection():
-    conn = sqlite3.connect(DB_PATH, timeout=60.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout = 60000")
-    try:
-        conn.execute("PRAGMA synchronous = NORMAL")
-        conn.execute("PRAGMA cache_size = -64000")
-        conn.execute("PRAGMA temp_store = MEMORY")
-        conn.execute("PRAGMA mmap_size = 268435456")
-    except Exception:
-        pass
-    return conn
+    def _open():
+        conn = sqlite3.connect(
+            DB_PATH,
+            timeout=60.0,
+            isolation_level="IMMEDIATE",
+            factory=_ResilientConnection,
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 60000")
+        try:
+            conn.execute("PRAGMA wal_autocheckpoint = 1000")
+            conn.execute("PRAGMA synchronous = NORMAL")
+            conn.execute("PRAGMA cache_size = -64000")
+            conn.execute("PRAGMA temp_store = MEMORY")
+            conn.execute("PRAGMA mmap_size = 268435456")
+        except Exception:
+            pass
+        return conn
+
+    return _run_with_lock_retry(_open)
 
 def init_db():
     conn = get_connection()

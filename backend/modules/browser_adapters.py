@@ -147,18 +147,24 @@ def connect_over_cdp_resilient(
     timeout_ms: int = 25000,
     max_attempts: int = 3,
     allow_restart: bool = True,
+    should_abort=None,
 ):
     """
     Kết nối Playwright tới Chrome CDP với timeout ngắn (mặc định 25s thay vì 180s)
     và tự động khởi động lại trình duyệt nếu Chrome bị treo handshake CDP.
+    Hỗ trợ `should_abort` callback để hủy ngay khi người dùng bấm Dừng Quét.
     """
     cdp_target = normalize_cdp_target(remote_address)
     restarted = False
 
     for attempt in range(1, max(1, max_attempts) + 1):
+        if should_abort is not None and should_abort():
+            raise InterruptedError(f"CDP connect aborted for profile {profile_id}")
         try:
             return playwright_instance.chromium.connect_over_cdp(cdp_target, timeout=timeout_ms)
         except Exception as cdp_err:
+            if should_abort is not None and should_abort():
+                raise InterruptedError(f"CDP connect aborted for profile {profile_id}") from cdp_err
             is_timeout = "timeout" in str(cdp_err).lower()
             if attempt >= max_attempts:
                 raise cdp_err
@@ -177,10 +183,16 @@ def connect_over_cdp_resilient(
                         target_mgr = adapter if adapter is not None else browser_manager
                         target_mgr.stop_profile(profile_id)
                         time.sleep(2.0)
+                        if should_abort is not None and should_abort():
+                            raise InterruptedError(f"CDP connect aborted before restart for profile {profile_id}")
                         new_addr = target_mgr.start_profile(profile_id)
+                    if should_abort is not None and should_abort():
+                        raise InterruptedError(f"CDP connect aborted after restart for profile {profile_id}")
                     if new_addr:
                         cdp_target = normalize_cdp_target(new_addr)
                         continue
+                except InterruptedError:
+                    raise
                 except Exception as restart_err:
                     logger.warning(f"[CDP] Không thể khởi động lại profile {profile_id}: {restart_err}")
 

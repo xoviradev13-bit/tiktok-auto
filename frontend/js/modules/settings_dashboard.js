@@ -1,10 +1,21 @@
 // ============================================================
 // SETTINGS TAB – API Key Management
 // ============================================================
-async function loadApiKeySettings() {
+async function loadApiKeySettings(isManual = false, triggerBtn = null) {
+    const btn = triggerBtn || (isManual ? (window.event?.target?.closest?.('button') || document.getElementById('btnRefreshSettingsKeys')) : null);
+    const origHtml = (isManual && btn) ? btn.innerHTML : null;
+    if (isManual && btn) {
+        btn.disabled = true;
+        btn.style.pointerEvents = 'none';
+        btn.style.opacity = '0.75';
+        btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Đang Tải...';
+    }
     try {
-        const res = await fetch('/api/settings/keys');
-        if (!res.ok) return;
+        const res = await fetch('/api/settings/keys?_t=' + Date.now());
+        if (!res.ok) {
+            if (isManual) throw new Error(`HTTP ${res.status}`);
+            return;
+        }
         const data = await res.json();
 
         // YouTube keys – show one per line
@@ -130,37 +141,53 @@ async function loadApiKeySettings() {
         renderKeyPoolTable(data.youtube_key_pool || []);
 
         // Load Telegram Alert Channels
-        loadTelegramChannels();
+        const extraLoads = [];
+        if (typeof loadTelegramChannels === 'function') extraLoads.push(loadTelegramChannels());
 
         // Load cleanup retention settings
-        try {
-            const cleanRes = await fetch('/api/settings/cleanup');
-            const cleanData = await cleanRes.json();
-            if (cleanData.status === 'success') {
-                const mode = cleanData.retention_mode || '7';
-                const radios = document.querySelectorAll('input[name="cleanupRetentionMode"]');
-                radios.forEach(r => {
-                    r.checked = (r.value === mode);
-                });
-                const customInput = document.getElementById('inputCleanupCustomDays');
-                if (customInput && cleanData.custom_days) {
-                    customInput.value = cleanData.custom_days;
+        extraLoads.push((async () => {
+            try {
+                const cleanRes = await fetch('/api/settings/cleanup?_t=' + Date.now());
+                const cleanData = await cleanRes.json();
+                if (cleanData.status === 'success') {
+                    const mode = cleanData.retention_mode || '7';
+                    const radios = document.querySelectorAll('input[name="cleanupRetentionMode"]');
+                    radios.forEach(r => {
+                        r.checked = (r.value === mode);
+                    });
+                    const customInput = document.getElementById('inputCleanupCustomDays');
+                    if (customInput && cleanData.custom_days) {
+                        customInput.value = cleanData.custom_days;
+                    }
                 }
+            } catch (e) {
+                console.error('Lỗi nạp cấu hình dọn dẹp:', e);
             }
-        } catch (e) {
-            console.error('Lỗi nạp cấu hình dọn dẹp:', e);
+        })());
+
+        // Load System Tray & Auto-Start, Download Filter, AI Usage Tracking & Cost stats
+        if (typeof loadSystemTraySettings === 'function') extraLoads.push(loadSystemTraySettings());
+        if (typeof loadDownloadFilterSettings === 'function') extraLoads.push(loadDownloadFilterSettings());
+        if (typeof loadAiUsageStats === 'function') extraLoads.push(loadAiUsageStats());
+        if (typeof loadSchedulerSettings === 'function') extraLoads.push(loadSchedulerSettings());
+
+        await Promise.allSettled(extraLoads);
+
+        if (isManual && typeof showToast === 'function') {
+            showToast('✅ Đã làm mới cài đặt & API Keys!');
         }
-
-        // Load System Tray & Auto-Start settings
-        loadSystemTraySettings();
-
-        // Load Download Filter settings (min/max duration)
-        loadDownloadFilterSettings();
-
-        // Load AI Usage Tracking & Cost stats
-        loadAiUsageStats();
     } catch (err) {
         console.error('loadApiKeySettings error:', err);
+        if (isManual && typeof showToast === 'function') {
+            showToast('❌ Lỗi làm mới cài đặt: ' + (err.message || err), true);
+        }
+    } finally {
+        if (btn) {
+            btn.disabled = false;
+            btn.style.pointerEvents = '';
+            btn.style.opacity = '';
+            if (origHtml !== null) btn.innerHTML = origHtml;
+        }
     }
 }
 

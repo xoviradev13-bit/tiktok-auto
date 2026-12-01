@@ -171,19 +171,15 @@
                         </select>
                     </div>
 
-                    <!-- Filter Creator Program (Yes / No) -->
+                    <!-- Filter Creator Program (Đã bật / Chưa bật) -->
                     <div class="sort-control">
                         <label for="filterGpmCreatorProgram"><i class="fa-solid fa-certificate text-gold"></i> Creator
                             Program:</label>
                         <select id="filterGpmCreatorProgram" class="custom-select" style="min-width: 145px;"
                             onchange="renderGpmProfilesTable()">
                             <option value="ALL" selected>Tất cả Creator Program</option>
-                            <option value="YES">✅ Đã bật Creator (Yes)</option>
-                            <option value="NO">❌ Chưa bật Creator (No)</option>
-                            <option value="ACTIVE">⚡ Đang hoạt động (Active)</option>
-                            <option value="NOT_ENROLLED">⏸️ Chưa bật (Đủ 10K)</option>
-                            <option value="INELIGIBLE">➖ Chưa đủ ĐK (&lt; 10K)</option>
-                            <option value="BANNED">🚫 Bị cấm / Ngừng</option>
+                            <option value="YES">✅ Đã bật Creator</option>
+                            <option value="NO">❌ Chưa bật Creator</option>
                         </select>
                     </div>
 
@@ -298,7 +294,8 @@
                             Followers <i class="fa-solid fa-sort sort-icon"></i>
                         </th>
                         <th class="sortable" id="th-gpm-total_views" onclick="handleGpmHeaderSort('total_views')"
-                            title="Bấm để sắp xếp theo Tổng Views" style="min-width: 105px;">
+                            title="Tổng lượt xem (Views) trong 7 ngày gần nhất — Bấm để sắp xếp"
+                            style="min-width: 105px;">
                             Tổng Views <i class="fa-solid fa-sort sort-icon"></i>
                         </th>
                         <th class="sortable" id="th-gpm-campaign" onclick="handleGpmHeaderSort('campaign_name')"

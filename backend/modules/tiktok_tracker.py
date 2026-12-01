@@ -18,10 +18,15 @@ logger = get_logger("tiktok_tracker")
 
 _busy_profiles_lock = threading.Lock()
 _busy_profiles = set()
+_scan_state_lock = threading.Lock()
 _is_scanning_all = False
 _cancel_scan_flag = False
+_scan_cancel_event = threading.Event()
+_active_browser_scan_ids = set()
 _scan_progress = {
     "is_scanning": False,
+    "cancelling": False,
+    "cancelled": False,
     "current": 0,
     "current_index": 0,
     "total": 0,
@@ -31,6 +36,21 @@ _scan_progress = {
     "status_message": "",
     "message": ""
 }
+
+
+def _close_profiles_async(profile_ids: List[str]) -> None:
+    """Đóng khẩn cấp song song các GPM profile đang quét để ngắt kết nối Playwright/CDP ngay lập tức."""
+    def _stop_one(gid: str) -> None:
+        try:
+            gpm_client.stop_profile(gid)
+        except Exception as err:
+            logger.debug(f"Bỏ qua lỗi khi đóng khẩn cấp profile {gid}: {err}")
+
+    threads = [threading.Thread(target=_stop_one, args=(gid,), daemon=True) for gid in profile_ids]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=6.0)
 
 def parse_followers(val: Any) -> int:
     """Chuyển đổi chuỗi follower (10.5K, 1.2M, 10,450, 1) sang số nguyên an toàn"""
@@ -198,14 +218,66 @@ class TikTokTracker:
                         } catch(e) {}
                     }
 
+                    // 4.3. Gọi Aweme Insight API (chuẩn Untitled-8: request 14 ngày, cắt status:2 cuối để lấy đủ 7 ngày đã chốt)
+                    let views7d = null;
+                    try {
+                        const typeReq = JSON.stringify([
+                            { insigh_type: "vv_history", days: 14, end_days: 1 },
+                            { insigh_type: "follower_num_history", days: 14, end_days: 1 }
+                        ]);
+                        const tzOffset = -(new Date().getTimezoneOffset()) * 60;
+                        const iRes = await fetch(`/aweme/v2/data/insight/?tz_offset=${tzOffset}&type_requests=${encodeURIComponent(typeReq)}`, {
+                            credentials: "include",
+                            signal: AbortSignal.timeout(4000)
+                        });
+                        if (iRes.ok) {
+                            const iData = await iRes.json();
+                            const fnHist = iData?.follower_num_history || [];
+                            if (Array.isArray(fnHist) && fnHist.length > 0) {
+                                for (let idx = fnHist.length - 1; idx >= 0; idx--) {
+                                    if (Number(fnHist[idx]?.status) === 2) continue;
+                                    if (fnHist[idx]?.value !== null && fnHist[idx]?.value !== undefined) {
+                                        followersRaw = Number(fnHist[idx].value);
+                                        break;
+                                    }
+                                }
+                            }
+                            const vv = iData?.vv_history;
+                            if (Array.isArray(vv)) {
+                                let trim = 0;
+                                for (let idx = vv.length - 1; idx >= 0; idx--) {
+                                    if (Number(vv[idx]?.status) === 2) trim += 1;
+                                    else break;
+                                }
+                                const end = vv.length - trim;
+                                const start = Math.max(0, end - 7);
+                                let sum7 = 0;
+                                for (let idx = start; idx < end; idx++) sum7 += Number(vv[idx]?.value || 0) || 0;
+                                views7d = sum7;
+                            }
+                        }
+                    } catch(e) {}
+
                     // 5. KIỂM TRA CHƯƠNG TRÌNH CREATOR REWARDS (TIKTOK BETA)
+                    const _parseCount = (val) => {
+                        if (typeof val === "number") return Math.floor(val);
+                        const s = String(val || "0").trim().replace(/,/g, "").replace(/\s+/g, "");
+                        const m = s.match(/([\d.]+)\s*([KMBkmb])?/);
+                        if (!m) return 0;
+                        const num = parseFloat(m[1]) || 0;
+                        const unit = (m[2] || "").toUpperCase();
+                        if (unit === "K") return Math.floor(num * 1000);
+                        if (unit === "M") return Math.floor(num * 1000000);
+                        if (unit === "B") return Math.floor(num * 1000000000);
+                        return Math.floor(num);
+                    };
                     let creatorProgram = "unknown";
                     try {
-                        const parsedF = parseInt(String(followersRaw || "0").replace(/[^0-9]/g, ""), 10) || 0;
+                        const parsedF = _parseCount(followersRaw);
                         if (parsedF < 10000) {
                             creatorProgram = "ineligible";
                         } else {
-                            // Tham chiếu Untitled-2: Gọi /tiktok/v1/creator/m10n_center/reward_analytics để kiểm tra program 9
+                            creatorProgram = "active"; // Tài khoản >= 10k mặc định chuẩn Beta trừ khi reward_analytics xác nhận khác
                             try {
                                 const mRes = await fetch("/tiktok/v1/creator/m10n_center/reward_analytics", {
                                     credentials: "include",
@@ -213,15 +285,14 @@ class TikTokTracker:
                                 });
                                 if (mRes.ok) {
                                     const mData = await mRes.json();
-                                    const inc = mData?.data?.m10n_program_user_income || mData?.m10n_program_user_income || [];
-                                    const hasCrp = inc.some(p => p.m10n_program === 9 || /creator\s*reward/i.test(p.m10n_program_name || ""));
-                                    creatorProgram = hasCrp ? "active" : (inc.length > 0 ? "banned" : "not_enrolled");
-                                } else {
-                                    creatorProgram = "active"; // Tài khoản >= 10k mặc định chuẩn Beta
+                                    const okStatus = mData?.status_code === 0 || Boolean(mData?.data);
+                                    if (okStatus) {
+                                        const inc = mData?.data?.m10n_program_user_income || mData?.m10n_program_user_income || [];
+                                        const hasCrp = inc.some(p => p.m10n_program === 9 || /creator\s*reward/i.test(p.m10n_program_name || ""));
+                                        creatorProgram = hasCrp ? "active" : (inc.length > 0 ? "banned" : "not_enrolled");
+                                    }
                                 }
-                            } catch(e) {
-                                creatorProgram = "active";
-                            }
+                            } catch(e) {}
                         }
                     } catch(e) {}
 
@@ -281,6 +352,7 @@ class TikTokTracker:
                         userId: authUserId,
                         secUid: authSecUid,
                         followersRaw: followersRaw,
+                        views7d: views7d,
                         creatorProgram: creatorProgram,
                         videosRaw: videosRaw
                     };
@@ -292,10 +364,16 @@ class TikTokTracker:
             if username:
                 username = username.strip().replace("@", "")
             followers = parse_followers(raw.get("followersRaw"))
-            creator_program = raw.get("creatorProgram") or ("active" if followers >= 10000 else "ineligible")
+            raw_cp = (raw.get("creatorProgram") or "").strip().lower()
+            if followers < 10000:
+                creator_program = "ineligible"
+            elif raw_cp in ("active", "banned", "not_enrolled"):
+                creator_program = raw_cp
+            else:
+                creator_program = "active"
 
             # Chuẩn hóa danh sách video cào được từ Browser
-            from backend.modules.gpm_profile_reader import parse_video_item_to_dict
+            from backend.modules.gpm_profile_reader import parse_video_item_to_dict, sum_video_views_last_7_days
             raw_vids = raw.get("videosRaw") or []
             browser_videos = []
             seen_ids = set()
@@ -305,6 +383,15 @@ class TikTokTracker:
                     seen_ids.add(pv["video_id_str"])
                     browser_videos.append(pv)
 
+            raw_views_7d = raw.get("views7d")
+            if raw_views_7d is not None:
+                try:
+                    views_7d = int(raw_views_7d)
+                except Exception:
+                    views_7d = sum_video_views_last_7_days(browser_videos)
+            else:
+                views_7d = sum_video_views_last_7_days(browser_videos)
+
             return {
                 "is_logged_in": is_logged_in,
                 "username": username if is_logged_in else None,
@@ -313,6 +400,7 @@ class TikTokTracker:
                 "tiktok_uid": raw.get("userId") if is_logged_in else None,
                 "sec_uid": raw.get("secUid") if is_logged_in else None,
                 "followers": followers if is_logged_in else 0,
+                "views_7d": views_7d if is_logged_in else 0,
                 "creator_program": creator_program if is_logged_in else "unknown",
                 "videos": browser_videos,
                 "found": bool(is_logged_in and username)
@@ -321,7 +409,13 @@ class TikTokTracker:
             log_event("WARNING", f"Lỗi trích xuất thông số TikTok từ trang: {e}")
             return {"is_logged_in": False, "username": None, "nickname": None, "user_id": None, "tiktok_uid": None, "sec_uid": None, "followers": 0, "found": False}
 
-    def scan_single_gpm_profile(self, gpm_id: str, auto_close: bool = True, force_browser: bool = False) -> Dict[str, Any]:
+    def scan_single_gpm_profile(
+        self,
+        gpm_id: str,
+        auto_close: bool = True,
+        force_browser: bool = False,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Dict[str, Any]:
         """
         Quét chỉ số của 1 profile GPMLogin.
 
@@ -335,7 +429,14 @@ class TikTokTracker:
             gpm_id: GPMLogin profile UUID.
             auto_close: Tự động đóng browser sau khi quét (chỉ áp dụng khi cần Browser Path).
             force_browser: Bắt buộc dùng Browser Path dù session file tồn tại.
+            cancel_event: Event của batch scan để hủy ngang tức thì khi người dùng bấm Dừng Quét.
         """
+        def _is_aborted() -> bool:
+            return cancel_event is not None and cancel_event.is_set()
+
+        if _is_aborted():
+            return {"success": False, "cancelled": True, "gpm_id": gpm_id, "message": "Đã dừng quét"}
+
         if is_profile_busy(gpm_id):
             return {
                 "success": False,
@@ -352,6 +453,8 @@ class TikTokTracker:
             if is_gpm_reader_available() and not force_browser:
                 log_event("INFO", f"[ZeroRAM] Đang đọc cookie profile GPMLogin cho {gpm_id}...")
                 session_result = fetch_account_info_from_gpm(gpm_id)
+                if _is_aborted():
+                    return {"success": False, "cancelled": True, "gpm_id": gpm_id, "message": "Đã dừng quét"}
 
                 if session_result.get("found") and session_result.get("is_logged_in"):
                     plat = session_result.get("platform", "tiktok")
@@ -511,27 +614,42 @@ class TikTokTracker:
             # BROWSER PATH (Fallback): Mở GPMLogin profile qua Playwright CDP
             # Chỉ chạy khi không có cookie hoặc cookie đã hết hạn
             # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+            if _is_aborted():
+                return {"success": False, "cancelled": True, "gpm_id": gpm_id, "message": "Đã dừng quét"}
+
             log_event("INFO", f"[Browser] Mở GPM profile {gpm_id} để quét follower (Browser Path)...")
-            gpm_client.ensure_gpm_running()
-            remote_address = gpm_client.start_profile(gpm_id, low_ram_mode=True)
-            if not remote_address:
-                log_event("ERROR", f"Không thể khởi động GPM profile {gpm_id} để quét follower.")
-                return {"success": False, "message": "Không thể kết nối cổng debug GPMLogin"}
-
+            with _scan_state_lock:
+                _active_browser_scan_ids.add(gpm_id)
+            browser_started = False
             try:
-                from playwright.sync_api import sync_playwright
-            except ImportError:
-                if auto_close:
-                    gpm_client.stop_profile(gpm_id)
-                return {"success": False, "message": "Playwright chưa được cài đặt"}
+                gpm_client.ensure_gpm_running()
+                if _is_aborted():
+                    return {"success": False, "cancelled": True, "gpm_id": gpm_id, "message": "Đã dừng quét"}
 
-            result = {"username": None, "followers": 0, "found": False}
-            try:
+                remote_address = gpm_client.start_profile(gpm_id, low_ram_mode=True, should_abort=_is_aborted)
+                if _is_aborted():
+                    return {"success": False, "cancelled": True, "gpm_id": gpm_id, "message": "Đã dừng quét"}
+                if not remote_address:
+                    log_event("ERROR", f"Không thể khởi động GPM profile {gpm_id} để quét follower.")
+                    return {"success": False, "message": "Không thể kết nối cổng debug GPMLogin"}
+                browser_started = True
+
+                try:
+                    from playwright.sync_api import sync_playwright
+                except ImportError:
+                    return {"success": False, "message": "Playwright chưa được cài đặt"}
+
+                result = {"username": None, "followers": 0, "found": False}
                 from backend.modules.browser_adapters import connect_over_cdp_resilient
+
                 def _restart_tracker():
                     gpm_client.stop_profile(gpm_id)
+                    if _is_aborted():
+                        return None
                     time.sleep(2.0)
-                    return gpm_client.start_profile(gpm_id, low_ram_mode=True)
+                    if _is_aborted():
+                        return None
+                    return gpm_client.start_profile(gpm_id, low_ram_mode=True, should_abort=_is_aborted)
 
                 with sync_playwright() as p:
                     browser = connect_over_cdp_resilient(
@@ -541,6 +659,7 @@ class TikTokTracker:
                         restart_fn=_restart_tracker,
                         timeout_ms=25000,
                         max_attempts=3,
+                        should_abort=_is_aborted,
                     )
                     ctx = browser.contexts[0] if browser.contexts else browser.new_context()
 
@@ -558,9 +677,19 @@ class TikTokTracker:
                     if not page:
                         page = ctx.pages[0] if ctx.pages else ctx.new_page()
 
+                    if _is_aborted():
+                        browser.close()
+                        return {"success": False, "cancelled": True, "gpm_id": gpm_id, "message": "Đã dừng quét"}
+
                     if "tiktokstudio" not in page.url.lower():
                         page.goto("https://www.tiktok.com/tiktokstudio", timeout=30000, wait_until="domcontentloaded")
+                    if _is_aborted():
+                        browser.close()
+                        return {"success": False, "cancelled": True, "gpm_id": gpm_id, "message": "Đã dừng quét"}
                     time.sleep(2.0)
+                    if _is_aborted():
+                        browser.close()
+                        return {"success": False, "cancelled": True, "gpm_id": gpm_id, "message": "Đã dừng quét"}
 
                     # Kiểm tra dấu hiệu tài khoản bị banned, restricted, checkpoint hoặc proxy dead
                     health = account_health.check_page_account_health(page, gpm_id)
@@ -582,12 +711,23 @@ class TikTokTracker:
                         result = {
                             "is_logged_in": is_logged_in,
                             "username": username,
+                            "nickname": metrics.get("nickname"),
+                            "user_id": metrics.get("user_id"),
+                            "tiktok_uid": metrics.get("tiktok_uid"),
+                            "sec_uid": metrics.get("sec_uid"),
                             "followers": followers,
+                            "views_7d": metrics.get("views_7d", 0),
+                            "creator_program": metrics.get("creator_program"),
+                            "videos": metrics.get("videos") or [],
                             "found": bool(is_logged_in and username)
                         }
                     browser.close()
+            except InterruptedError:
+                return {"success": False, "cancelled": True, "gpm_id": gpm_id, "message": "Đã dừng quét"}
             finally:
-                if auto_close:
+                with _scan_state_lock:
+                    _active_browser_scan_ids.discard(gpm_id)
+                if browser_started and (auto_close or _is_aborted()):
                     gpm_client.stop_profile(gpm_id)
 
             if result.get("health_status") and result.get("health_status") != "active":
@@ -612,10 +752,14 @@ class TikTokTracker:
                 cp_status = result.get("creator_program")
                 if not cp_status:
                     cp_status = "active" if f_count >= 10000 else "ineligible"
+                b_videos = result.get("videos") or []
+                from backend.modules.gpm_profile_reader import sum_video_views_last_7_days
+                b_views_7d = int(result.get("views_7d") if result.get("views_7d") is not None else sum_video_views_last_7_days(b_videos))
+
                 update_res = metrics_tracker.update_profile_stats(
                     gpm_id=gpm_id,
                     followers=f_count,
-                    total_views=0,
+                    total_views=b_views_7d,
                     username=u_name,
                     nickname=n_name,
                     tiktok_uid=t_uid,
@@ -626,7 +770,6 @@ class TikTokTracker:
                 account_health.update_health_status(gpm_id, "active", "")
                 
                 # Tự động lưu video và tính lại Flop Status (Browser Path)
-                b_videos = result.get("videos") or []
                 try:
                     from backend.modules.channel_evaluator import upsert_profile_videos, recalculate_profile_flop
                     conn_b = get_connection()
@@ -676,12 +819,21 @@ class TikTokTracker:
     def stop_scan(self) -> Dict[str, Any]:
         """Dừng ngay tiến trình quét toàn bộ profile theo yêu cầu của người dùng"""
         global _cancel_scan_flag, _is_scanning_all, _scan_progress
-        if not _is_scanning_all:
-            return {"success": True, "message": "Hiện không có tiến trình quét nào đang chạy."}
-        _cancel_scan_flag = True
-        _scan_progress["message"] = "Đang dừng tiến trình quét..."
+        with _scan_state_lock:
+            if not _is_scanning_all and not _scan_progress.get("is_scanning", False):
+                return {"success": True, "message": "Hiện không có tiến trình quét nào đang chạy."}
+            _cancel_scan_flag = True
+            _scan_cancel_event.set()
+            _scan_progress["cancelling"] = True
+            _scan_progress["cancelled"] = True
+            _scan_progress["status_message"] = "🛑 Đang dừng quét và đóng các profile đang chạy..."
+            _scan_progress["message"] = "🛑 Đang dừng quét và đóng các profile đang chạy..."
+            active_ids = list(_active_browser_scan_ids)
+
         log_event("WARNING", "🛑 [TIKTOK TRACKER] Nhận được tín hiệu DỪNG QUÉT từ người dùng.")
-        return {"success": True, "message": "Đang dừng tiến trình quét..."}
+        if active_ids:
+            threading.Thread(target=_close_profiles_async, args=(active_ids,), daemon=True, name="StopScanBrowserKill").start()
+        return {"success": True, "message": "🛑 Đang dừng quét và đóng các profile đang chạy..."}
 
     def get_scan_progress(self) -> Dict[str, Any]:
         """Lấy thông tin tiến độ quét trực tiếp thời gian thực"""
@@ -690,12 +842,28 @@ class TikTokTracker:
 
     def scan_all_profiles(self, delay_seconds: float = 1.0, max_workers: Optional[int] = None) -> Dict[str, Any]:
         """Quét toàn bộ danh sách profile GPM (hỗ trợ đa luồng Invisible Browser Pool 3-5 workers và Dừng Quét)"""
-        global _is_scanning_all, _cancel_scan_flag, _scan_progress
-        if _is_scanning_all:
-            return {"success": False, "message": "Tiến trình quét toàn bộ profile đang chạy..."}
-
-        _is_scanning_all = True
-        _cancel_scan_flag = False
+        global _is_scanning_all, _cancel_scan_flag, _scan_progress, _scan_cancel_event
+        with _scan_state_lock:
+            if _is_scanning_all:
+                return {"success": False, "message": "Tiến trình quét toàn bộ profile đang chạy..."}
+            _is_scanning_all = True
+            _cancel_scan_flag = False
+            run_cancel = threading.Event()
+            _scan_cancel_event = run_cancel
+            _active_browser_scan_ids.clear()
+            _scan_progress = {
+                "is_scanning": True,
+                "cancelling": False,
+                "cancelled": False,
+                "current": 0,
+                "current_index": 0,
+                "total": 0,
+                "current_profile_name": "",
+                "percent": 0,
+                "success_count": 0,
+                "status_message": "Đang đồng bộ danh sách profile từ GPMLogin...",
+                "message": "Đang đồng bộ danh sách profile từ GPMLogin...",
+            }
 
         # Đọc cấu hình max_workers nếu không truyền vào
         if max_workers is None:
@@ -712,46 +880,65 @@ class TikTokTracker:
 
         # Tự động đồng bộ với GPMLogin trước khi quét để thêm profile mới, cập nhật group và xóa profile đã bị xóa trên GPM
         try:
-            active_gpm_list = gpm_client.get_profiles()
-            group_map = {}
-            try:
-                group_map = gpm_client.list_groups()
-            except Exception:
-                pass
+            if not run_cancel.is_set():
+                active_gpm_list = gpm_client.get_profiles()
+                group_map = {}
+                try:
+                    if not run_cancel.is_set():
+                        group_map = gpm_client.list_groups()
+                except Exception:
+                    pass
 
-            if active_gpm_list:
-                conn_sync = get_connection()
-                cursor_sync = conn_sync.cursor()
-                active_ids = set()
-                for p in active_gpm_list:
-                    active_ids.add(p["id"])
-                    g_id = str(p.get("group_id") or p.get("groupId") or "").strip()
-                    g_name = str(p.get("group_name") or p.get("groupName") or p.get("group") or "").strip()
-                    if not g_name and g_id in group_map:
-                        g_name = group_map[g_id]
-                    cursor_sync.execute('''
-                        INSERT INTO gpm_profiles (gpm_id, name, raw_proxy, group_id, group_name)
-                        VALUES (?, ?, ?, ?, ?)
-                        ON CONFLICT(gpm_id) DO UPDATE SET
-                            name = excluded.name,
-                            raw_proxy = excluded.raw_proxy,
-                            group_id = COALESCE(NULLIF(excluded.group_id, ''), gpm_profiles.group_id, ''),
-                            group_name = COALESCE(NULLIF(excluded.group_name, ''), gpm_profiles.group_name, '')
-                    ''', (p["id"], p["name"], p["raw_proxy"], g_id, g_name))
+                if active_gpm_list and not run_cancel.is_set():
+                    conn_sync = get_connection()
+                    cursor_sync = conn_sync.cursor()
+                    active_ids = set()
+                    for p in active_gpm_list:
+                        active_ids.add(p["id"])
+                        g_id = str(p.get("group_id") or p.get("groupId") or "").strip()
+                        g_name = str(p.get("group_name") or p.get("groupName") or p.get("group") or "").strip()
+                        if not g_name and g_id in group_map:
+                            g_name = group_map[g_id]
+                        cursor_sync.execute('''
+                            INSERT INTO gpm_profiles (gpm_id, name, raw_proxy, group_id, group_name)
+                            VALUES (?, ?, ?, ?, ?)
+                            ON CONFLICT(gpm_id) DO UPDATE SET
+                                name = excluded.name,
+                                raw_proxy = excluded.raw_proxy,
+                                group_id = COALESCE(NULLIF(excluded.group_id, ''), gpm_profiles.group_id, ''),
+                                group_name = COALESCE(NULLIF(excluded.group_name, ''), gpm_profiles.group_name, '')
+                        ''', (p["id"], p["name"], p["raw_proxy"], g_id, g_name))
 
-                # Xóa các profile trong DB mà không còn tồn tại trên GPMLogin
-                cursor_sync.execute("SELECT gpm_id, name FROM gpm_profiles")
-                for db_p in cursor_sync.fetchall():
-                    if db_p["gpm_id"] not in active_ids:
-                        cursor_sync.execute("DELETE FROM gpm_profiles WHERE gpm_id = ?", (db_p["gpm_id"],))
-                        log_event("INFO", f"[AUTO-SYNC] Đã xóa profile '{db_p['name']}' ({db_p['gpm_id']}) do không còn trên GPMLogin.")
+                    # Xóa các profile trong DB mà không còn tồn tại trên GPMLogin
+                    cursor_sync.execute("SELECT gpm_id, name FROM gpm_profiles")
+                    for db_p in cursor_sync.fetchall():
+                        if db_p["gpm_id"] not in active_ids:
+                            cursor_sync.execute("DELETE FROM gpm_profiles WHERE gpm_id = ?", (db_p["gpm_id"],))
+                            log_event("INFO", f"[AUTO-SYNC] Đã xóa profile '{db_p['name']}' ({db_p['gpm_id']}) do không còn trên GPMLogin.")
 
-                conn_sync.commit()
-                conn_sync.close()
+                    conn_sync.commit()
+                    conn_sync.close()
         except Exception as sync_err:
             log_event("WARNING", f"[TIKTOK TRACKER] Bỏ qua tự động đồng bộ trước khi quét: {sync_err}")
 
         try:
+            if run_cancel.is_set():
+                cancel_msg = "🛑 Đã dừng quét trước khi khởi chạy."
+                _scan_progress = {
+                    "is_scanning": False,
+                    "cancelling": False,
+                    "cancelled": True,
+                    "current": 0,
+                    "current_index": 0,
+                    "total": 0,
+                    "current_profile_name": "",
+                    "percent": 0,
+                    "success_count": 0,
+                    "status_message": cancel_msg,
+                    "message": cancel_msg,
+                }
+                return {"success": True, "total": 0, "scanned_count": 0, "success_count": 0, "cancelled": True, "results": [], "message": cancel_msg}
+
             conn = get_connection()
             cursor = conn.cursor()
             cursor.execute("SELECT id, gpm_id, name, tiktok_username, followers_count FROM gpm_profiles ORDER BY id ASC")
@@ -760,15 +947,16 @@ class TikTokTracker:
 
             if not profiles:
                 _scan_progress = {
-                    "is_scanning": False, 
+                    "is_scanning": False,
+                    "cancelling": False,
+                    "cancelled": False,
                     "current": 0,
-                    "current_index": 0, 
-                    "total": 0, 
-                    "percent": 0, 
+                    "current_index": 0,
+                    "total": 0,
+                    "percent": 0,
                     "status_message": "Không có profile nào",
                     "message": "Không có profile nào"
                 }
-                _is_scanning_all = False
                 return {"success": True, "scanned": 0, "message": "Không có profile nào trong DB"}
 
             results = []
@@ -779,26 +967,27 @@ class TikTokTracker:
 
             # Khởi tạo trạng thái ban đầu để frontend hiển thị ngay
             first_name = profiles[0].get("name") or profiles[0].get("gpm_id")
-            _scan_progress = {
-                "is_scanning": True,
-                "current": 0,
-                "current_index": 0,
-                "total": total_cnt,
-                "current_profile_name": first_name,
-                "current_gpm_id": profiles[0].get("gpm_id"),
-                "percent": 0,
-                "success_count": 0,
-                "status_message": f"Bắt đầu đồng bộ [0/{total_cnt}] ({max_workers} luồng)...",
-                "message": f"Bắt đầu đồng bộ [0/{total_cnt}] ({max_workers} luồng)..."
-            }
+            if not run_cancel.is_set():
+                _scan_progress = {
+                    "is_scanning": True,
+                    "cancelling": False,
+                    "cancelled": False,
+                    "current": 0,
+                    "current_index": 0,
+                    "total": total_cnt,
+                    "current_profile_name": first_name,
+                    "current_gpm_id": profiles[0].get("gpm_id"),
+                    "percent": 0,
+                    "success_count": 0,
+                    "status_message": f"Bắt đầu đồng bộ [0/{total_cnt}] ({max_workers} luồng)...",
+                    "message": f"Bắt đầu đồng bộ [0/{total_cnt}] ({max_workers} luồng)..."
+                }
 
             # Nếu max_workers == 1 hoặc chỉ có 1 profile: Chạy tuần tự truyền thống
             if max_workers <= 1 or total_cnt == 1:
                 for i, p in enumerate(profiles):
-                    if _cancel_scan_flag:
+                    if run_cancel.is_set():
                         log_event("WARNING", "🛑 [TIKTOK TRACKER] Đã dừng quét tuần tự theo yêu cầu của người dùng.")
-                        _scan_progress["status_message"] = "Đã dừng quét"
-                        _scan_progress["message"] = "Đã dừng quét"
                         break
 
                     gpm_id = p["gpm_id"]
@@ -810,14 +999,27 @@ class TikTokTracker:
                         completed_count += 1
                         continue
 
-                    res = self.scan_single_gpm_profile(gpm_id, auto_close=True)
+                    res = self.scan_single_gpm_profile(gpm_id, auto_close=True, cancel_event=run_cancel)
+                    if res.get("cancelled"):
+                        break
+
                     completed_count += 1
                     if res.get("success"):
                         success_count += 1
+                    results.append({"gpm_id": gpm_id, "name": p_name, **res})
+
+                    if run_cancel.is_set():
+                        _scan_progress["current"] = completed_count
+                        _scan_progress["current_index"] = completed_count
+                        _scan_progress["percent"] = int((completed_count / total_cnt) * 100)
+                        _scan_progress["success_count"] = success_count
+                        break
 
                     current_pct = int((completed_count / total_cnt) * 100)
                     _scan_progress = {
                         "is_scanning": True,
+                        "cancelling": False,
+                        "cancelled": False,
                         "current": completed_count,
                         "current_index": completed_count,
                         "total": total_cnt,
@@ -828,17 +1030,17 @@ class TikTokTracker:
                         "status_message": f"Đang quét [{completed_count}/{total_cnt}]: {p_name}",
                         "message": f"Đang quét [{completed_count}/{total_cnt}]: {p_name}"
                     }
-                    results.append({"gpm_id": gpm_id, "name": p_name, **res})
 
-                    if i < total_cnt - 1 and not _cancel_scan_flag:
-                        time.sleep(delay_seconds)
+                    if i < total_cnt - 1 and delay_seconds > 0:
+                        if run_cancel.wait(delay_seconds):
+                            break
             else:
                 # Chạy đa luồng song song (Profile Sync Pool cho dàn hàng trăm - hàng ngàn nick)
                 log_event("INFO", f"🚀 [TIKTOK TRACKER] Bắt đầu đồng bộ song song {total_cnt} profiles với {max_workers} luồng...")
 
                 def _scan_profile_worker(p_item):
                     nonlocal completed_count, success_count
-                    if _cancel_scan_flag:
+                    if run_cancel.is_set():
                         return None
 
                     g_id = p_item["gpm_id"]
@@ -846,11 +1048,14 @@ class TikTokTracker:
 
                     if is_profile_busy(g_id):
                         with progress_lock:
-                            completed_count += 1
-                            results.append({"gpm_id": g_id, "name": pr_name, "status": "skipped_busy"})
+                            if not run_cancel.is_set():
+                                completed_count += 1
+                                results.append({"gpm_id": g_id, "name": pr_name, "status": "skipped_busy"})
                         return None
 
-                    res = self.scan_single_gpm_profile(g_id, auto_close=True)
+                    res = self.scan_single_gpm_profile(g_id, auto_close=True, cancel_event=run_cancel)
+                    if res.get("cancelled"):
+                        return None
 
                     with progress_lock:
                         completed_count += 1
@@ -861,35 +1066,81 @@ class TikTokTracker:
                         _scan_progress["current_index"] = completed_count
                         _scan_progress["percent"] = current_pct
                         _scan_progress["success_count"] = success_count
-                        _scan_progress["current_profile_name"] = pr_name
-                        _scan_progress["current_gpm_id"] = g_id
-                        _scan_progress["status_message"] = f"Đang đồng bộ [{completed_count}/{total_cnt}]: {pr_name} ({success_count} thành công)"
-                        _scan_progress["message"] = _scan_progress["status_message"]
                         results.append({"gpm_id": g_id, "name": pr_name, **res})
+                        if not run_cancel.is_set():
+                            _scan_progress["current_profile_name"] = pr_name
+                            _scan_progress["current_gpm_id"] = g_id
+                            _scan_progress["status_message"] = f"Đang đồng bộ [{completed_count}/{total_cnt}]: {pr_name} ({success_count} thành công)"
+                            _scan_progress["message"] = _scan_progress["status_message"]
 
-                    if delay_seconds > 0 and not _cancel_scan_flag:
-                        time.sleep(delay_seconds)
+                    if run_cancel.is_set():
+                        return None
+
+                    if delay_seconds > 0 and not run_cancel.is_set():
+                        run_cancel.wait(delay_seconds)
                     return res
 
-                with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="ProfileSyncPool") as executor:
+                executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="ProfileSyncPool")
+                try:
                     futures = [executor.submit(_scan_profile_worker, p) for p in profiles]
-                    concurrent.futures.wait(futures)
+                    pending = set(futures)
+                    while pending:
+                        if run_cancel.is_set():
+                            for f in list(pending):
+                                f.cancel()
+                            # Cho phép worker đang dở có tối đa 3s để đóng trình duyệt sạch sẽ, không chặn vô thời hạn
+                            concurrent.futures.wait(pending, timeout=3.0)
+                            break
+                        _, pending = concurrent.futures.wait(pending, timeout=0.4)
+                finally:
+                    executor.shutdown(wait=False, cancel_futures=True)
+
+            if run_cancel.is_set():
+                cancel_pct = int((completed_count / total_cnt) * 100) if total_cnt > 0 else 0
+                cancel_msg = f"🛑 Đã dừng quét [{completed_count}/{total_cnt}]: {success_count} thành công"
+                log_event("WARNING", f"🛑 [TIKTOK TRACKER] {cancel_msg}")
+                _scan_progress = {
+                    "is_scanning": False,
+                    "cancelling": False,
+                    "cancelled": True,
+                    "current": completed_count,
+                    "current_index": completed_count,
+                    "total": total_cnt,
+                    "current_profile_name": "",
+                    "percent": cancel_pct,
+                    "success_count": success_count,
+                    "status_message": cancel_msg,
+                    "message": cancel_msg,
+                }
+                return {
+                    "success": True,
+                    "total": total_cnt,
+                    "scanned_count": len(results),
+                    "success_count": success_count,
+                    "cancelled": True,
+                    "results": results,
+                    "message": cancel_msg,
+                }
 
             # Tự động lập lịch quét bù cho các profile bị tạm bỏ qua do bận đăng video
             busy_items = [p for p in profiles if any(r.get("gpm_id") == p.get("gpm_id") and r.get("status") == "skipped_busy" for r in results)]
-            if busy_items and not _cancel_scan_flag:
+            if busy_items and not run_cancel.is_set():
                 log_event("INFO", f"⏳ Phát hiện {len(busy_items)} profile đang bận đăng bài. Hệ thống sẽ tự động quét bù ngay sau khi đăng bài hoàn tất...")
                 def _retry_busy_profiles():
                     time.sleep(30)
                     for bp in busy_items:
+                        if run_cancel.is_set():
+                            return
                         g_id = bp.get("gpm_id")
                         if not g_id:
                             continue
                         for _ in range(12):  # Chờ tối đa 6 phút cho tiến trình đăng xong
+                            if run_cancel.is_set():
+                                return
                             if not is_profile_busy(g_id):
                                 log_event("INFO", f"🔄 Profile {bp.get('name') or g_id} đã rảnh sau khi đăng bài. Bắt đầu quét bù chỉ số...")
                                 try:
-                                    self.scan_single_gpm_profile(g_id, auto_close=True)
+                                    self.scan_single_gpm_profile(g_id, auto_close=True, cancel_event=run_cancel)
                                 except Exception as err:
                                     logger.warning(f"Lỗi khi quét bù profile {g_id}: {err}")
                                 break
@@ -909,6 +1160,8 @@ class TikTokTracker:
             log_event("INFO", f"🏁 [TIKTOK TRACKER] {summary_msg}")
             _scan_progress = {
                 "is_scanning": False,
+                "cancelling": False,
+                "cancelled": False,
                 "current": len(results),
                 "current_index": len(results),
                 "total": total_cnt,
@@ -923,13 +1176,16 @@ class TikTokTracker:
                 "total": total_cnt,
                 "scanned_count": len(results),
                 "success_count": success_count,
-                "cancelled": _cancel_scan_flag,
+                "cancelled": False,
                 "results": results,
                 "message": summary_msg
             }
         finally:
-            _is_scanning_all = False
-            _cancel_scan_flag = False
-            _scan_progress["is_scanning"] = False
+            with _scan_state_lock:
+                if _scan_cancel_event is run_cancel:
+                    _is_scanning_all = False
+                    _cancel_scan_flag = False
+                    _scan_progress["is_scanning"] = False
+                    _scan_progress["cancelling"] = False
 
 tiktok_tracker = TikTokTracker()

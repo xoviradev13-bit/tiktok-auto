@@ -6,8 +6,9 @@
                 <p class="panel-sub">Thêm, chỉnh sửa và xoay vòng API Keys. Hỗ trợ nhiều YouTube API Key để
                     tránh hết quota.</p>
             </div>
-            <button class="btn btn-sm btn-secondary" onclick="loadApiKeySettings()"><i class="fa-solid fa-rotate"></i>
-                Làm Mới</button>
+            <button class="btn btn-sm btn-secondary" id="btnRefreshSettingsKeys"
+                onclick="loadApiKeySettings(true, this)"><i class="fa-solid fa-rotate"></i>
+                <span>Làm Mới</span></button>
         </div>
 
         <!-- Giao Diện & Ngôn Ngữ -->

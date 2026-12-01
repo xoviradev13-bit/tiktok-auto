@@ -161,6 +161,89 @@ class GPMClient:
         self.base_url = base_url.rstrip("/")
         self.cached_working_base: Optional[str] = None
         self.last_discovery_attempt: float = 0.0
+        self._active_profile_ports: Dict[str, str] = {}
+        self._ports_lock = threading.Lock()
+
+    def _remember_profile_port(self, profile_id: str, remote_addr: Optional[str]) -> None:
+        if not profile_id or not remote_addr:
+            return
+        import re
+        m = re.search(r":(\d+)(?:/|$)", str(remote_addr))
+        if m:
+            with self._ports_lock:
+                self._active_profile_ports[profile_id] = m.group(1)
+
+    def _find_chrome_pids_for_profile(self, profile_id: str) -> List[str]:
+        """Tìm nhanh PID của tiến trình Chrome thuộc profile (không dùng tasklist /V gây treo)."""
+        import subprocess, re
+        pids: List[str] = []
+        if not profile_id:
+            return pids
+        needle = profile_id.lower()
+        cflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+
+        # 1. Tìm nhanh qua Win32 ProcessCommandLineInformation (~0.3s, match chính xác --user-data-dir=...<profile_id>)
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                import ctypes.wintypes as wt
+                out = subprocess.check_output(
+                    ["tasklist", "/NH", "/FO", "CSV", "/FI", "IMAGENAME eq chrome.exe"],
+                    creationflags=cflags,
+                ).decode("utf-8", errors="ignore")
+                q = chr(34)
+                candidate_pids = []
+                for line in out.splitlines():
+                    parts = line.split(q + "," + q)
+                    if len(parts) > 1:
+                        p_str = parts[1].strip(q).strip()
+                        if p_str.isdigit():
+                            candidate_pids.append(int(p_str))
+
+                if candidate_pids:
+                    ntdll = ctypes.windll.ntdll
+                    k32 = ctypes.windll.kernel32
+
+                    class _UNICODE_STRING(ctypes.Structure):
+                        _fields_ = [("Length", wt.USHORT), ("MaximumLength", wt.USHORT), ("Buffer", ctypes.c_void_p)]
+
+                    for cpid in candidate_pids:
+                        h = k32.OpenProcess(0x1000, False, cpid)
+                        if not h:
+                            continue
+                        try:
+                            buf = ctypes.create_string_buffer(8192)
+                            ret_len = wt.ULONG()
+                            if ntdll.NtQueryInformationProcess(h, 60, buf, len(buf), ctypes.byref(ret_len)) == 0:
+                                us = _UNICODE_STRING.from_buffer_copy(buf.raw[: ctypes.sizeof(_UNICODE_STRING)])
+                                if us.Length and us.Buffer:
+                                    cmd = ctypes.wstring_at(us.Buffer, us.Length // 2).lower()
+                                    if needle in cmd and "--type=" not in cmd:
+                                        s_pid = str(cpid)
+                                        if s_pid not in pids:
+                                            pids.append(s_pid)
+                        finally:
+                            k32.CloseHandle(h)
+            except Exception:
+                pass
+
+        # 2. Nếu đã ghi nhận port CDP của profile này, dò thêm PID đang LISTEN trên port đó
+        with self._ports_lock:
+            known_port = self._active_profile_ports.get(profile_id)
+        if known_port and sys.platform == "win32":
+            try:
+                net_out = subprocess.check_output(
+                    ["netstat", "-ano", "-p", "TCP"], creationflags=cflags
+                ).decode("utf-8", errors="ignore")
+                pat = re.compile(rf"127\.0\.0\.1:{re.escape(known_port)}\s+\S+\s+LISTENING\s+(\d+)", re.IGNORECASE)
+                for m in pat.finditer(net_out):
+                    p_str = m.group(1)
+                    if p_str.isdigit() and p_str != "0" and p_str not in pids:
+                        pids.append(p_str)
+            except Exception:
+                pass
+
+        return pids
 
     def discover_api_base(self) -> Optional[str]:
         """Tự động dò cổng và phiên bản API (v1 / v3) của GPMLogin giống agent.js"""
@@ -375,32 +458,8 @@ class GPMClient:
         """Tự động phát hiện cổng debug của profile đang chạy sẵn nếu có (dành cho ProfileInUse)"""
         import subprocess, re
         try:
-            # Lấy tên profile từ SQLite để tìm theo window title nếu có
-            prof_name = ""
-            try:
-                from backend.database import get_connection
-                conn = get_connection()
-                cur = conn.cursor()
-                cur.execute("SELECT name FROM gpm_profiles WHERE gpm_id = ? OR id = ?", (profile_id, profile_id))
-                row = cur.fetchone()
-                conn.close()
-                if row and row["name"]:
-                    prof_name = row["name"]
-            except Exception:
-                pass
-
-            search_terms = [t for t in [prof_name, profile_id, profile_id[:8]] if t]
             cflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-            out = subprocess.check_output('tasklist /V /FO CSV', shell=True, creationflags=cflags).decode('utf-8', errors='ignore')
-            target_pids = []
-            for line in out.splitlines():
-                if 'chrome.exe' in line.lower():
-                    if any(term.lower() in line.lower() for term in search_terms):
-                        parts = line.split('","')
-                        if len(parts) > 1:
-                            pid = parts[1].replace('"', '').strip()
-                            if pid.isdigit() and pid not in target_pids:
-                                target_pids.append(pid)
+            target_pids = self._find_chrome_pids_for_profile(profile_id)
 
             for pid in target_pids:
                 try:
@@ -414,8 +473,11 @@ class GPMClient:
                                     v = requests.get(f'http://127.0.0.1:{port}/json/version', timeout=1).json()
                                     ws = v.get('webSocketDebuggerUrl')
                                     if ws:
+                                        self._remember_profile_port(profile_id, ws)
                                         return ws
-                                    return f"127.0.0.1:{port}"
+                                    addr = f"127.0.0.1:{port}"
+                                    self._remember_profile_port(profile_id, addr)
+                                    return addr
                                 except Exception:
                                     pass
                 except Exception:
@@ -432,6 +494,7 @@ class GPMClient:
         mute_audio: bool = False,
         invisible: Optional[bool] = None,
         grid_slot: Optional[int] = None,
+        should_abort=None,
     ) -> Optional[str]:
         """
         Khởi chạy profile trên GPMLogin
@@ -440,11 +503,22 @@ class GPMClient:
         - low_ram_mode=True: Tiết kiệm tối đa RAM (tắt GPU, tắt load ảnh, ẩn cửa sổ offscreen)
         - invisible=True: Ẩn hoàn toàn cửa sổ ra ngoài màn hình (-3200, -3200) để không che khuất hay làm phiền người dùng
         """
+        def _aborted() -> bool:
+            return should_abort is not None and should_abort()
+
+        if _aborted():
+            return None
+
         # 1. Kiểm tra nếu profile đã đang chạy sẵn thì tận dụng luôn không cần restart
         running_addr = self.find_running_debug_address(profile_id)
         if running_addr:
+            if _aborted():
+                return None
             log_event("INFO", f"🎯 Profile {profile_id} đã đang mở sẵn trên máy. Tự động kết nối trực tiếp tại {running_addr}")
             return running_addr
+
+        if _aborted():
+            return None
 
         if invisible is None:
             try:
@@ -463,11 +537,16 @@ class GPMClient:
 
         base = self.discover_api_base()
         if not base:
+            if _aborted():
+                return None
             log_event("INFO", f"GPMLogin API chưa kết nối. Đang kích hoạt tự động mở GPMLogin để mở profile {profile_id}...")
             self.ensure_gpm_running()
             base = self.discover_api_base()
         if not base:
             log_event("WARNING", f"Không thể kết nối GPMLogin API sau khi thử tự mở. Vui lòng kiểm tra phần mềm GPMLogin.")
+            return None
+
+        if _aborted():
             return None
 
         # Đảm bảo profile được gán đúng Proxy từ ClipFlow DB trước khi mở
@@ -488,6 +567,9 @@ class GPMClient:
                 self.update_profile_proxy(profile_id, target_proxy)
         except Exception:
             pass
+
+        if _aborted():
+            return None
 
         def _do_start(api_base: str) -> Optional[str]:
             url = f"{api_base}/profiles/start/{profile_id}?skip_proxy_check=true"
@@ -578,6 +660,11 @@ class GPMClient:
 
                 remote_addr = self._extract_debug_address(data)
                 if remote_addr:
+                    self._remember_profile_port(profile_id, remote_addr)
+                    if _aborted():
+                        log_event("INFO", f"🛑 Profile {profile_id} vừa mở nhưng nhận lệnh dừng — đóng ngay lập tức.")
+                        self.stop_profile(profile_id)
+                        return None
                     log_event("INFO", f"Khởi động thành công GPM profile {profile_id} tại {remote_addr}")
                     return remote_addr
 
@@ -588,16 +675,30 @@ class GPMClient:
             addr = _do_start(base)
             if not addr:
                 grid_window_manager.release_slot(profile_id)
+                return None
+            if _aborted():
+                self.stop_profile(profile_id)
+                return None
             return addr
         except requests.exceptions.ConnectionError as conn_err:
+            if _aborted():
+                grid_window_manager.release_slot(profile_id)
+                return None
             log_event("WARNING", f"Mất kết nối tới GPMLogin API khi mở profile {profile_id}. Đang thử tự khởi động lại GPMLogin...")
             if self.ensure_gpm_running():
+                if _aborted():
+                    grid_window_manager.release_slot(profile_id)
+                    return None
                 new_base = self.discover_api_base()
                 if new_base:
                     try:
                         addr = _do_start(new_base)
                         if not addr:
                             grid_window_manager.release_slot(profile_id)
+                            return None
+                        if _aborted():
+                            self.stop_profile(profile_id)
+                            return None
                         return addr
                     except Exception as retry_err:
                         log_event("ERROR", f"Lỗi thử lại sau khi bật GPMLogin: {retry_err}")
@@ -611,24 +712,23 @@ class GPMClient:
     def stop_profile(self, profile_id: str) -> bool:
         """
         Đóng profile trên GPMLogin một cách chuẩn xác:
-        1. Gọi endpoint chính xác của GPMLogin (/profiles/stop/{id}).
+        1. Gọi endpoint chính xác của GPMLogin (/profiles/stop/{id} / /profiles/close/{id}).
         2. Bỏ qua response fallback giả (404 trả về {"data": "GPMLogin Global API"}).
-        3. Kiểm tra và dọn dẹp các tiến trình Chrome còn sót lại nếu có.
+        3. Kiểm tra và dọn dẹp tức thì các tiến trình Chrome còn sót lại qua CommandLine + port CDP.
         4. Giải phóng slot chia lưới màn hình (Auto-Grid).
         """
         grid_window_manager.release_slot(profile_id)
         base = self.discover_api_base()
         stopped = False
         if base:
-            # Thứ tự ưu tiên: endpoint chính xác /profiles/stop/{id} trước
             endpoints = [
                 f"{base}/profiles/stop/{profile_id}",
+                f"{base}/profiles/close/{profile_id}",
                 f"{base}/profile/stop?profile_id={profile_id}",
-                f"{base}/profiles/close/{profile_id}"
             ]
             for url in endpoints:
                 try:
-                    resp = requests.get(url, timeout=8)
+                    resp = requests.get(url, timeout=4)
                     if resp.status_code == 200:
                         json_data = resp.json()
                         # Bỏ qua nếu là fallback route mặc định của GPM khi không tìm thấy route
@@ -641,24 +741,25 @@ class GPMClient:
                 except Exception:
                     continue
 
-        # Đảm bảo đóng dứt điểm: kiểm tra Chrome process của profile này
+        if stopped:
+            time.sleep(0.2)
+
+        # Đảm bảo đóng dứt điểm: diệt mọi tiến trình Chrome thuộc profile còn sót
         self.kill_profile_processes(profile_id)
+        with self._ports_lock:
+            self._active_profile_ports.pop(profile_id, None)
         return True
 
     def kill_profile_processes(self, profile_id: str) -> bool:
-        """Đảm bảo tắt các tiến trình Chrome của profile nếu bị kẹt ngầm"""
+        """Đảm bảo tắt các tiến trình Chrome của profile nếu bị kẹt ngầm (dò CommandLine & CDP port, nhanh <0.5s)."""
         import subprocess
         try:
             cflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-            search_terms = [t for t in [profile_id, profile_id[:8]] if t]
-            out = subprocess.check_output('tasklist /V /FO CSV', shell=True, creationflags=cflags).decode('utf-8', errors='ignore')
-            for line in out.splitlines():
-                if 'chrome.exe' in line.lower() and any(term.lower() in line.lower() for term in search_terms):
-                    parts = line.split('","')
-                    if len(parts) > 1:
-                        pid = parts[1].replace('"', '').strip()
-                        if pid.isdigit():
-                            subprocess.run(f"taskkill /F /T /PID {pid}", shell=True, capture_output=True, creationflags=cflags)
+            pids = self._find_chrome_pids_for_profile(profile_id)
+            for pid in pids:
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, creationflags=cflags)
+            if pids:
+                log_event("INFO", f"🧹 Đã ép đóng {len(pids)} tiến trình Chrome còn sót của profile {profile_id}.")
             return True
         except Exception:
             return False
