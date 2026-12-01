@@ -1482,8 +1482,15 @@ def trigger_gpm_profile_warmup(gpm_id: str, bg_tasks: BackgroundTasks, minutes: 
             if not remote_addr:
                 log_event("ERROR", f"Không thể khởi động profile {gpm_id} để warm-up")
                 return
+            from backend.modules.browser_adapters import connect_over_cdp_resilient
             with sync_playwright() as p:
-                browser = p.chromium.connect_over_cdp(f"http://{remote_addr}")
+                browser = connect_over_cdp_resilient(
+                    p,
+                    remote_addr,
+                    profile_id=gpm_id,
+                    timeout_ms=25000,
+                    max_attempts=3,
+                )
                 ctx = browser.contexts[0] if browser.contexts else browser.new_context()
                 try:
                     _cdp = ctx.new_cdp_session(ctx.pages[0] if ctx.pages else ctx.new_page())
@@ -3777,7 +3784,8 @@ def sync_local_videos_with_db(force: bool = False):
     def _probe_duration(p):
         try:
             bin_path = get_ffmpeg_binary()
-            res = subprocess.run([bin_path, "-i", str(p)], capture_output=True, text=True, errors="replace", timeout=8)
+            cflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+            res = subprocess.run([bin_path, "-i", str(p)], capture_output=True, text=True, errors="replace", timeout=8, creationflags=cflags)
             m = re.search(r"Duration:\s*(\d+):(\d+):(\d+\.\d+)", res.stderr)
             if m:
                 return round(int(m.group(1))*3600 + int(m.group(2))*60 + float(m.group(3)), 1)

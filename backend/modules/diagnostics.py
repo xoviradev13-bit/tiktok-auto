@@ -75,7 +75,8 @@ def run_environment_diagnostics() -> Dict[str, Any]:
     ffmpeg_ok = False
     ffmpeg_version = "Không rõ"
     try:
-        res = subprocess.run([ffmpeg_bin, "-version"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5)
+        cflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+        res = subprocess.run([ffmpeg_bin, "-version"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5, creationflags=cflags)
         if res.returncode == 0:
             ffmpeg_ok = True
             lines = res.stdout.split("\n")
@@ -110,7 +111,8 @@ def run_environment_diagnostics() -> Dict[str, Any]:
     node_version = ""
     if node_bin:
         try:
-            res = subprocess.run([node_bin, "--version"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5)
+            cflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+            res = subprocess.run([node_bin, "--version"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5, creationflags=cflags)
             if res.returncode == 0:
                 node_ok = True
                 node_version = res.stdout.strip()

@@ -128,3 +128,60 @@ class UnifiedBrowserManager:
         return adapter.stop_profile(profile_id) if adapter else False
 
 browser_manager = UnifiedBrowserManager()
+
+
+def normalize_cdp_target(remote_address: str) -> str:
+    """Chuẩn hóa chuỗi địa chỉ debug CDP thành ws:// hoặc http://"""
+    addr = (remote_address or "").strip()
+    if addr.startswith("ws://") or addr.startswith("http://") or addr.startswith("https://"):
+        return addr
+    return f"http://{addr}"
+
+
+def connect_over_cdp_resilient(
+    playwright_instance,
+    remote_address: str,
+    profile_id: Optional[str] = None,
+    adapter=None,
+    restart_fn=None,
+    timeout_ms: int = 25000,
+    max_attempts: int = 3,
+    allow_restart: bool = True,
+):
+    """
+    Kết nối Playwright tới Chrome CDP với timeout ngắn (mặc định 25s thay vì 180s)
+    và tự động khởi động lại trình duyệt nếu Chrome bị treo handshake CDP.
+    """
+    cdp_target = normalize_cdp_target(remote_address)
+    restarted = False
+
+    for attempt in range(1, max(1, max_attempts) + 1):
+        try:
+            return playwright_instance.chromium.connect_over_cdp(cdp_target, timeout=timeout_ms)
+        except Exception as cdp_err:
+            is_timeout = "timeout" in str(cdp_err).lower()
+            if attempt >= max_attempts:
+                raise cdp_err
+
+            if is_timeout and allow_restart and profile_id and not restarted:
+                restarted = True
+                log_event(
+                    "WARNING",
+                    f"⚠️ [CDP] Kết nối CDP tới profile {profile_id} bị treo quá {timeout_ms // 1000}s. Đang tự động khởi động lại trình duyệt để phục hồi...",
+                )
+                try:
+                    new_addr = None
+                    if restart_fn is not None:
+                        new_addr = restart_fn()
+                    else:
+                        target_mgr = adapter if adapter is not None else browser_manager
+                        target_mgr.stop_profile(profile_id)
+                        time.sleep(2.0)
+                        new_addr = target_mgr.start_profile(profile_id)
+                    if new_addr:
+                        cdp_target = normalize_cdp_target(new_addr)
+                        continue
+                except Exception as restart_err:
+                    logger.warning(f"[CDP] Không thể khởi động lại profile {profile_id}: {restart_err}")
+
+            time.sleep(1.5)

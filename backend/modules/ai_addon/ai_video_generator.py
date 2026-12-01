@@ -535,7 +535,8 @@ class AIVideoGenerator:
                     "-show_entries", "stream=width,height,duration",
                     "-of", "json", input_path
                 ]
-                res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10)
+                cflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+                res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10, creationflags=cflags)
                 data = json.loads(res.stdout)
                 streams = data.get("streams", [])
                 if streams:
@@ -564,15 +565,16 @@ class AIVideoGenerator:
         f_mid = temp_dir / f"{Path(clip_path).stem}_f2.jpg"
 
         try:
+            cflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
             subprocess.run([
                 self.ffmpeg_bin, "-y", "-ss", "0.1", "-i", clip_path,
                 "-vframes", "1", "-q:v", "2", str(f_start)
-            ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+            ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, creationflags=cflags)
 
             subprocess.run([
                 self.ffmpeg_bin, "-y", "-ss", "2.0", "-i", clip_path,
                 "-vframes", "1", "-q:v", "2", str(f_mid)
-            ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+            ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, creationflags=cflags)
 
             if not (f_start.exists() and f_mid.exists()):
                 return False

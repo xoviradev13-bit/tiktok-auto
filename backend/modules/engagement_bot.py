@@ -391,9 +391,21 @@ CRITICAL RULES:
                 raise RuntimeError(f"Không thể khởi động GPM profile {gpm_id}")
 
             from playwright.sync_api import sync_playwright
+            from backend.modules.browser_adapters import connect_over_cdp_resilient
+            def _restart_eng_pin():
+                gpm_client.stop_profile(gpm_id)
+                time.sleep(2.0)
+                return gpm_client.start_profile(gpm_id, low_ram_mode=False, mute_audio=True)
+
             with sync_playwright() as p:
-                cdp_target = remote_address if remote_address.startswith("ws://") or remote_address.startswith("http://") else f"http://{remote_address}"
-                browser = p.chromium.connect_over_cdp(cdp_target)
+                browser = connect_over_cdp_resilient(
+                    p,
+                    remote_address,
+                    profile_id=gpm_id,
+                    restart_fn=_restart_eng_pin,
+                    timeout_ms=25000,
+                    max_attempts=3,
+                )
                 ctx = browser.contexts[0] if browser.contexts else browser.new_context()
                 page = ctx.new_page()
 
@@ -583,9 +595,21 @@ CRITICAL RULES:
                 raise RuntimeError(f"Không thể khởi động GPM profile {gpm_id}")
 
             from playwright.sync_api import sync_playwright
+            from backend.modules.browser_adapters import connect_over_cdp_resilient
+            def _restart_eng_pin():
+                gpm_client.stop_profile(gpm_id)
+                time.sleep(2.0)
+                return gpm_client.start_profile(gpm_id, low_ram_mode=False, mute_audio=True)
+
             with sync_playwright() as p:
-                cdp_target = remote_address if remote_address.startswith("ws://") or remote_address.startswith("http://") else f"http://{remote_address}"
-                browser = p.chromium.connect_over_cdp(cdp_target)
+                browser = connect_over_cdp_resilient(
+                    p,
+                    remote_address,
+                    profile_id=gpm_id,
+                    restart_fn=_restart_eng_pin,
+                    timeout_ms=25000,
+                    max_attempts=3,
+                )
                 ctx = browser.contexts[0] if browser.contexts else browser.new_context()
                 page = ctx.new_page()
 

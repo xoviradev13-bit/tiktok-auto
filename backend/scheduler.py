@@ -238,6 +238,35 @@ class BackgroundScheduler:
                     except Exception:
                         pass
                     log_event("INFO", f"[WATCHDOG] 🚀 Khởi động hệ thống: Đã tự động phục hồi Task #{tid} (bị dở dang do tắt ứng dụng) về 'queued' để đăng lại.")
+
+                # Phục hồi các engagement_tasks bị dở dang ở trạng thái 'processing' khi app/máy tính tắt đột ngột
+                try:
+                    cursor.execute("""
+                        SELECT et.id, et.task_type, gp.gpm_id
+                        FROM engagement_tasks et
+                        LEFT JOIN gpm_profiles gp ON et.gpm_profile_id = gp.id
+                        WHERE et.status = 'processing'
+                    """)
+                    stuck_engs = cursor.fetchall()
+                    for et in stuck_engs:
+                        et_id = et["id"]
+                        cursor.execute("""
+                            UPDATE engagement_tasks
+                            SET status = 'pending',
+                                error_message = 'Tự động phục hồi sau khi khởi động lại ứng dụng/máy tính'
+                            WHERE id = ?
+                        """, (et_id,))
+                        conn.commit()
+                        try:
+                            from backend.modules.tiktok_tracker import set_profile_busy
+                            if et["gpm_id"]:
+                                set_profile_busy(et["gpm_id"], False)
+                        except Exception:
+                            pass
+                        log_event("INFO", f"[WATCHDOG] 🚀 Khởi động hệ thống: Đã tự động phục hồi Engagement Task #{et_id} ({et['task_type']}) về 'pending'.")
+                except Exception as e_eng_rec:
+                    log_event("WARNING", f"[WATCHDOG] Lỗi phục hồi engagement_tasks khi khởi động: {e_eng_rec}")
+
                 conn.close()
                 return
             # Runtime check
@@ -616,9 +645,15 @@ class BackgroundScheduler:
                     log_event("WARNING", f"[WARM-UP ONLY] Không thể khởi động profile '{p_name}' ({gid})")
                     continue
 
+                from backend.modules.browser_adapters import connect_over_cdp_resilient
                 with sync_playwright() as pw:
-                    cdp_target = remote_addr if (remote_addr.startswith("ws://") or remote_addr.startswith("http://")) else f"http://{remote_addr}"
-                    browser = pw.chromium.connect_over_cdp(cdp_target)
+                    browser = connect_over_cdp_resilient(
+                        pw,
+                        remote_addr,
+                        profile_id=gid,
+                        timeout_ms=25000,
+                        max_attempts=3,
+                    )
                     contexts = browser.contexts
                     context = contexts[0] if contexts else browser.new_context()
                     page = context.pages[0] if context.pages else context.new_page()
@@ -699,216 +734,307 @@ class BackgroundScheduler:
 
         conn = get_connection()
         cursor = conn.cursor()
-        now_dt = datetime.now()
-        now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            now_dt = datetime.now()
+            now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
 
-        # Lấy các task đang ở trạng thái queued và tới giờ đăng (thỏa mãn cả scheduled_time và retry_after)
-        cursor.execute('''
-        SELECT ut.id, ut.video_id, ut.title, ut.tags, 
-               COALESCE(NULLIF(ut.video_path, ''), v.rendered_path) as rendered_path, 
-               gp.gpm_id, ut.gpm_profile_id, COALESCE(ut.retry_count, 0) as retry_count,
-               v.channel_id, COALESCE(ut.part_number, 1) as part_number,
-               gp.tiktok_username, COALESCE(ut.variant_tag, '') as variant_tag,
-               COALESCE(ut.hook_copy, '') as hook_copy
-        FROM upload_tasks ut
-        JOIN videos v ON ut.video_id = v.id
-        JOIN gpm_profiles gp ON ut.gpm_profile_id = gp.id
-        WHERE ut.status = 'queued' 
-          AND (ut.scheduled_time IS NULL OR ut.scheduled_time <= ?)
-          AND (ut.retry_after IS NULL OR ut.retry_after <= ?)
-        ORDER BY ut.scheduled_time ASC, ut.id ASC
-        LIMIT 60
-        ''', (now_str, now_str))
-        candidates = cursor.fetchall()
-        
-        from backend.modules.tiktok_tracker import is_profile_busy
-        from backend.database import get_linked_profile_ids
+            # Nạp trước danh sách chiến dịch (giảm query lặp trong vòng lặp và lọc chính xác channel_id / channel_ids)
+            cursor.execute("""
+                SELECT id, channel_id, channel_ids, gpm_profile_id, gpm_profile_ids,
+                       is_active, min_post_interval_minutes, daily_limit, post_schedule,
+                       warmup_mode, random_delay_minutes
+                FROM campaigns
+                ORDER BY id DESC
+            """)
+            all_campaigns = [dict(r) for r in cursor.fetchall()]
 
-        tasks_to_dispatch = []
-        dispatched_profiles = set()
-        dispatched_linked_ids = set()
+            def _campaign_matches_channel(camp: dict, ch_id_val: str) -> bool:
+                if camp.get("channel_id") == ch_id_val:
+                    return True
+                raw_cids = camp.get("channel_ids") or ""
+                if not raw_cids:
+                    return False
+                try:
+                    parsed = json.loads(raw_cids)
+                    if isinstance(parsed, list):
+                        return ch_id_val in parsed
+                except Exception:
+                    pass
+                return ch_id_val in raw_cids
 
-        for cand_row in candidates:
-            cand = dict(cand_row)
-            gpm_id = cand["gpm_id"]
-            cand_profile_id = cand["gpm_profile_id"]
-            cand_video_id = cand["video_id"]
-            cand_part_num = cand["part_number"] or 1
+            def _find_latest_campaign(ch_id_val: str):
+                if not ch_id_val:
+                    return None
+                for camp in all_campaigns:
+                    if _campaign_matches_channel(camp, ch_id_val):
+                        return camp
+                return None
 
-            # Edge Case Guard 1: Kiểm tra chiến dịch sở hữu video có đang bị tắt (is_active = 0) hoặc xóa không
-            try:
+            # Lấy toàn bộ các task đang ở trạng thái queued và tới giờ đăng (không giới hạn LIMIT 60 để tránh task bị tạm dừng/bận che khuất các chiến dịch đang chạy)
+            cursor.execute('''
+            SELECT ut.id, ut.video_id, ut.title, ut.tags, 
+                   COALESCE(NULLIF(ut.video_path, ''), v.rendered_path) as rendered_path, 
+                   gp.gpm_id, ut.gpm_profile_id, COALESCE(ut.retry_count, 0) as retry_count,
+                   v.channel_id, COALESCE(ut.part_number, 1) as part_number,
+                   gp.tiktok_username, COALESCE(ut.variant_tag, '') as variant_tag,
+                   COALESCE(ut.hook_copy, '') as hook_copy
+            FROM upload_tasks ut
+            JOIN videos v ON ut.video_id = v.id
+            JOIN gpm_profiles gp ON ut.gpm_profile_id = gp.id
+            WHERE ut.status = 'queued' 
+              AND (ut.scheduled_time IS NULL OR ut.scheduled_time <= ?)
+              AND (ut.retry_after IS NULL OR ut.retry_after <= ?)
+            ORDER BY ut.scheduled_time ASC, ut.id ASC
+            ''', (now_str, now_str))
+            candidates = cursor.fetchall()
+            
+            from backend.modules.tiktok_tracker import is_profile_busy
+            from backend.database import get_linked_profile_ids
+
+            tasks_to_dispatch = []
+            dispatched_profiles = set()
+            dispatched_linked_ids = set()
+
+            for cand_row in candidates:
+                cand = dict(cand_row)
+                gpm_id = cand["gpm_id"]
+                cand_profile_id = cand["gpm_profile_id"]
+                cand_video_id = cand["video_id"]
+                cand_part_num = cand["part_number"] or 1
+
+                # Edge Case Guard 1: Kiểm tra chiến dịch sở hữu video có đang bị tắt (is_active = 0) hoặc xóa không
                 ch_id = cand.get("channel_id")
-                if ch_id:
-                    cursor.execute("""
-                        SELECT is_active FROM campaigns
-                        WHERE (channel_id = ? OR channel_ids LIKE ?)
-                        ORDER BY id DESC LIMIT 1
-                    """, (ch_id, f"%{ch_id}%"))
-                    camp_active_row = cursor.fetchone()
-                    # Nếu có chiến dịch liên kết và chiến dịch đang tắt -> Tạm hoãn task, không đăng bài
-                    if camp_active_row and camp_active_row["is_active"] == 0:
-                        continue
-            except Exception:
-                pass
+                latest_camp = _find_latest_campaign(ch_id)
+                if latest_camp and latest_camp.get("is_active") == 0:
+                    continue
 
-            # Edge Case Guard 2: Kiểm tra Profile có còn thuộc chiến dịch hay đã bị gỡ/đổi chiến dịch
-            try:
-                if ch_id:
-                    cursor.execute("""
-                        SELECT gpm_profile_id, gpm_profile_ids FROM campaigns
-                        WHERE (channel_id = ? OR channel_ids LIKE ?) AND is_active = 1
-                        ORDER BY id DESC LIMIT 1
-                    """, (ch_id, f"%{ch_id}%"))
-                    camp_profiles_row = cursor.fetchone()
-                    if camp_profiles_row:
-                        raw_gpms = camp_profiles_row["gpm_profile_ids"] or ""
+                # Edge Case Guard 2: Kiểm tra Profile có còn thuộc chiến dịch hay đã bị gỡ/đổi chiến dịch
+                try:
+                    if latest_camp and latest_camp.get("is_active") == 1:
+                        raw_gpms = latest_camp.get("gpm_profile_ids") or ""
                         valid_pids = set()
-                        if camp_profiles_row["gpm_profile_id"]:
-                            valid_pids.add(int(camp_profiles_row["gpm_profile_id"]))
+                        if latest_camp.get("gpm_profile_id"):
+                            valid_pids.add(int(latest_camp["gpm_profile_id"]))
                         if raw_gpms:
                             try:
                                 for x in json.loads(raw_gpms):
                                     valid_pids.add(int(x))
                             except Exception:
                                 pass
-                        # Nếu danh sách profile của chiến dịch đã thay đổi và không còn nick này -> Tự động reassign hoặc hoãn
+                        # Nếu danh sách profile của chiến dịch đã thay đổi và không còn nick này -> Tự động reassign sang profile hợp lệ
                         if valid_pids and cand_profile_id not in valid_pids:
-                            # Reassign sang 1 profile hợp lệ đang còn trong chiến dịch
                             new_pid = next(iter(valid_pids))
+                            cursor.execute("SELECT gpm_id, tiktok_username FROM gpm_profiles WHERE id = ?", (new_pid,))
+                            new_prof_row = cursor.fetchone()
+                            if not new_prof_row:
+                                continue
                             cursor.execute("UPDATE upload_tasks SET gpm_profile_id = ? WHERE id = ?", (new_pid, cand["id"]))
                             conn.commit()
                             log_event("INFO", f"[UPLOAD WORKER] 🔄 Profile #{cand_profile_id} đã bị gỡ khỏi chiến dịch. Tự động chuyển Task #{cand['id']} sang profile #{new_pid}.")
                             cand_profile_id = new_pid
-            except Exception:
-                pass
-
-            # Bỏ qua nếu profile này đang được worker khác upload hoặc đang bận
-            with self._active_upload_lock:
-                if gpm_id in self._active_uploading_profiles:
-                    continue
-            if gpm_id in dispatched_profiles or is_profile_busy(gpm_id):
-                continue
-
-            # Khóa tuần tự Part (Series Sequencing Lock):
-            # Nếu task này là Part 2, Part 3... thì BẮT BUỘC các Part trước của cùng video_id phải đã đăng thành công ('completed')
-            if cand_part_num > 1:
-                cursor.execute("""
-                    SELECT COUNT(*) FROM upload_tasks
-                    WHERE video_id = ? AND part_number < ? AND status != 'completed'
-                """, (cand_video_id, cand_part_num))
-                uncompleted_prev = cursor.fetchone()[0]
-                if uncompleted_prev > 0:
-                    # Part trước chưa upload xong -> Bỏ qua task này, nhường lượt cho Part trước hoặc video khác
-                    continue
-
-            # Ưu tiên lấy cấu hình giãn cách riêng của Chiến dịch (nếu có), nếu không có thì dùng Cấu hình toàn cục (Global)
-            cooldown_mins = self.min_account_cooldown_minutes
-            try:
-                ch_id = cand["channel_id"]
-                if ch_id:
-                    cursor.execute("""
-                        SELECT min_post_interval_minutes FROM campaigns
-                        WHERE (channel_id = ? OR channel_ids LIKE ?) 
-                          AND min_post_interval_minutes IS NOT NULL 
-                          AND min_post_interval_minutes > 0
-                        ORDER BY id DESC LIMIT 1
-                    """, (ch_id, f"%{ch_id}%"))
-                    c_row = cursor.fetchone()
-                    if c_row and c_row["min_post_interval_minutes"]:
-                        cooldown_mins = max(15, int(c_row["min_post_interval_minutes"]))
-            except Exception:
-                pass
-
-            linked_ids = get_linked_profile_ids(cursor, cand_profile_id)
-            if any(lid in dispatched_linked_ids for lid in linked_ids):
-                continue
-            ph_linked = ",".join("?" for _ in linked_ids)
-
-            # A. Chống đăng trùng tuyệt đối (Duplicate Clip Guard across Browsers):
-            cursor.execute(f"""
-                SELECT ut.id, ut.uploaded_at, gp.name FROM upload_tasks ut
-                JOIN gpm_profiles gp ON ut.gpm_profile_id = gp.id
-                WHERE ut.video_id = ? 
-                  AND (ut.part_number = ? OR (ut.part_number IS NULL AND ? = 1))
-                  AND ut.status = 'completed'
-                  AND gp.id IN ({ph_linked})
-                  AND ut.id != ?
-            """, (cand_video_id, cand_part_num, cand_part_num, *linked_ids, cand["id"]))
-            already_done = cursor.fetchone()
-            if already_done:
-                cursor.execute("UPDATE upload_tasks SET status = 'skipped', error_message = ? WHERE id = ?",
-                    (f"Bỏ qua: Clip đã được đăng thành công trước đó (Task #{already_done['id']} qua profile '{already_done['name']}')", cand["id"]))
-                conn.commit()
-                log_event("WARNING", f"[UPLOAD WORKER] 🛡️ Chống đăng trùng: Video #{cand_video_id} (Part {cand_part_num}) đã được đăng thành công qua '{already_done['name']}' lúc {already_done['uploaded_at']}. Tự động đánh dấu 'skipped' Task #{cand['id']} để bảo vệ kênh!")
-                continue
-
-            # B. Khóa đồng thời kênh (Channel Concurrency Lock):
-            cursor.execute(f"""
-                SELECT ut.id, gp.name FROM upload_tasks ut
-                JOIN gpm_profiles gp ON ut.gpm_profile_id = gp.id
-                WHERE gp.id IN ({ph_linked}) AND ut.status = 'processing' AND ut.id != ?
-            """, (*linked_ids, cand["id"]))
-            in_progress = cursor.fetchone()
-            if in_progress:
-                log_event("INFO", f"[UPLOAD WORKER] ⏳ Kênh của Task #{cand['id']} đang có tiến trình upload khác đang chạy (Task #{in_progress['id']} qua '{in_progress['name']}'). Chờ phiên hoàn tất trước khi mở tiếp.")
-                continue
-
-            # C. Giãn cách tối thiểu liên trình duyệt (Cross-Browser Cooldown Guard):
-            cursor.execute(f"""
-                SELECT ut.uploaded_at, gp.name FROM upload_tasks ut
-                JOIN gpm_profiles gp ON ut.gpm_profile_id = gp.id
-                WHERE ut.gpm_profile_id IN ({ph_linked}) AND ut.status = 'completed' AND ut.uploaded_at IS NOT NULL
-                ORDER BY ut.uploaded_at DESC LIMIT 1
-            """, tuple(linked_ids))
-            last_upload = cursor.fetchone()
-            if last_upload and last_upload["uploaded_at"]:
-                try:
-                    last_uploaded_dt = datetime.strptime(last_upload["uploaded_at"], "%Y-%m-%d %H:%M:%S")
-                    elapsed_minutes = (now_dt - last_uploaded_dt).total_seconds() / 60.0
-                    if elapsed_minutes < cooldown_mins:
-                        postpone_minutes = int(cooldown_mins - elapsed_minutes) + random.randint(1, 5)
-                        new_time = (now_dt + timedelta(minutes=postpone_minutes)).strftime("%Y-%m-%d %H:%M:%S")
-                        cursor.execute("UPDATE upload_tasks SET scheduled_time = ? WHERE id = ?", (new_time, cand["id"]))
-                        conn.commit()
-                        log_event("WARNING", f"[UPLOAD WORKER] 🛡️ Kênh của profile '{cand['gpm_id']}' vừa đăng clip qua '{last_upload['name']}' lúc {last_upload['uploaded_at']} (cách đây {int(elapsed_minutes)}p). Giãn cách an toàn tối thiểu {cooldown_mins}p: Tự động lùi Task #{cand['id']} tới {new_time}.")
-                        continue
+                            gpm_id = new_prof_row["gpm_id"]
+                            cand["gpm_profile_id"] = new_pid
+                            cand["gpm_id"] = gpm_id
+                            cand["tiktok_username"] = new_prof_row["tiktok_username"]
                 except Exception:
                     pass
 
-            # Chốt chặn kiểm tra file video render thực tế trên đĩa (tránh mở GPM vô ích nếu file hỏng/rỗng)
-            video_path = cand["rendered_path"]
-            if not video_path or not os.path.exists(video_path) or os.path.getsize(video_path) < 1024:
-                err_text = f"File video không tồn tại hoặc bị lỗi rỗng (<1KB): {video_path}"
-                log_event("ERROR", f"[UPLOAD WORKER] Hủy Task #{cand['id']}: {err_text}")
-                cursor.execute("UPDATE upload_tasks SET status = 'failed', error_message = ? WHERE id = ?", (err_text, cand["id"]))
+                # Bỏ qua nếu profile này đang được worker khác upload hoặc đang bận
+                with self._active_upload_lock:
+                    if gpm_id in self._active_uploading_profiles:
+                        continue
+                if gpm_id in dispatched_profiles or is_profile_busy(gpm_id):
+                    continue
+
+                # Khóa tuần tự Part (Series Sequencing Lock):
+                # Nếu task này là Part 2, Part 3... thì mọi Part trước (1..cand_part_num-1) PHẢI có ít nhất 1 task 'completed'.
+                # Nếu một Part trước đã thất bại/bị bỏ qua vĩnh viễn (không còn task 'queued'/'processing'/'completed'),
+                # tự động đánh dấu Part sau là 'skipped' để không bị kẹt vĩnh viễn trong hàng đợi.
+                if cand_part_num > 1:
+                    cursor.execute("""
+                        SELECT part_number, status FROM upload_tasks
+                        WHERE video_id = ? AND part_number < ?
+                    """, (cand_video_id, cand_part_num))
+                    prev_rows = cursor.fetchall()
+                    prev_statuses_by_part = {}
+                    for pr in prev_rows:
+                        p_num = pr["part_number"] or 1
+                        prev_statuses_by_part.setdefault(p_num, set()).add(pr["status"])
+
+                    prev_waiting = False
+                    prev_permanently_blocked = False
+                    for req_p in range(1, cand_part_num):
+                        st_set = prev_statuses_by_part.get(req_p, set())
+                        if "completed" in st_set:
+                            continue
+                        if "queued" in st_set or "processing" in st_set:
+                            prev_waiting = True
+                        else:
+                            prev_permanently_blocked = True
+                            break
+
+                    if prev_permanently_blocked:
+                        cursor.execute(
+                            "UPDATE upload_tasks SET status = 'skipped', error_message = ? WHERE id = ?",
+                            ("Bỏ qua tự động: Part trước của video đã thất bại hoặc bị bỏ qua vĩnh viễn", cand["id"]),
+                        )
+                        conn.commit()
+                        log_event(
+                            "WARNING",
+                            f"[UPLOAD WORKER] ⏭️ Tự động đánh dấu 'skipped' Task #{cand['id']} (Video #{cand_video_id}, Part {cand_part_num}) do Part trước đã thất bại/bị bỏ qua vĩnh viễn.",
+                        )
+                        continue
+                    if prev_waiting:
+                        # Part trước chưa upload xong -> Bỏ qua lượt này, nhường lượt cho Part trước hoặc video khác
+                        continue
+
+                # Ưu tiên lấy cấu hình giãn cách riêng của Chiến dịch (nếu có), nếu không có thì dùng Cấu hình toàn cục (Global)
+                cooldown_mins = self.min_account_cooldown_minutes
+                if ch_id:
+                    for camp in all_campaigns:
+                        if _campaign_matches_channel(camp, ch_id) and camp.get("min_post_interval_minutes"):
+                            try:
+                                val = int(camp["min_post_interval_minutes"])
+                                if val > 0:
+                                    cooldown_mins = max(15, val)
+                                    break
+                            except Exception:
+                                pass
+
+                linked_ids = get_linked_profile_ids(cursor, cand_profile_id)
+                if any(lid in dispatched_linked_ids for lid in linked_ids):
+                    continue
+                ph_linked = ",".join("?" for _ in linked_ids)
+
+                # A. Chống đăng trùng tuyệt đối (Duplicate Clip Guard across Browsers):
+                cursor.execute(f"""
+                    SELECT ut.id, ut.uploaded_at, gp.name FROM upload_tasks ut
+                    JOIN gpm_profiles gp ON ut.gpm_profile_id = gp.id
+                    WHERE ut.video_id = ? 
+                      AND (ut.part_number = ? OR (ut.part_number IS NULL AND ? = 1))
+                      AND ut.status = 'completed'
+                      AND gp.id IN ({ph_linked})
+                      AND ut.id != ?
+                """, (cand_video_id, cand_part_num, cand_part_num, *linked_ids, cand["id"]))
+                already_done = cursor.fetchone()
+                if already_done:
+                    cursor.execute("UPDATE upload_tasks SET status = 'skipped', error_message = ? WHERE id = ?",
+                        (f"Bỏ qua: Clip đã được đăng thành công trước đó (Task #{already_done['id']} qua profile '{already_done['name']}')", cand["id"]))
+                    conn.commit()
+                    log_event("WARNING", f"[UPLOAD WORKER] 🛡️ Chống đăng trùng: Video #{cand_video_id} (Part {cand_part_num}) đã được đăng thành công qua '{already_done['name']}' lúc {already_done['uploaded_at']}. Tự động đánh dấu 'skipped' Task #{cand['id']} để bảo vệ kênh!")
+                    continue
+
+                # B. Khóa đồng thời kênh (Channel Concurrency Lock):
+                cursor.execute(f"""
+                    SELECT ut.id, gp.name FROM upload_tasks ut
+                    JOIN gpm_profiles gp ON ut.gpm_profile_id = gp.id
+                    WHERE gp.id IN ({ph_linked}) AND ut.status = 'processing' AND ut.id != ?
+                """, (*linked_ids, cand["id"]))
+                in_progress = cursor.fetchone()
+                if in_progress:
+                    log_event("INFO", f"[UPLOAD WORKER] ⏳ Kênh của Task #{cand['id']} đang có tiến trình upload khác đang chạy (Task #{in_progress['id']} qua '{in_progress['name']}'). Chờ phiên hoàn tất trước khi mở tiếp.")
+                    continue
+
+                # C1. Chốt chặn giới hạn ngày (Daily Limit Guard - bảo vệ tài khoản khi chạy bù nhiều ngày tồn đọng):
+                if latest_camp:
+                    try:
+                        from backend.modules.distributor import distributor
+                        sched_str, eff_daily_limit, eff_min_interval = distributor._get_effective_schedule_params(
+                            latest_camp, cand_profile_id, cursor=cursor
+                        )
+                        if eff_daily_limit and eff_daily_limit > 0:
+                            today_prefix = now_dt.strftime("%Y-%m-%d") + "%"
+                            cursor.execute(f"""
+                                SELECT COUNT(*) FROM upload_tasks
+                                WHERE gpm_profile_id IN ({ph_linked})
+                                  AND status = 'completed'
+                                  AND COALESCE(uploaded_at, scheduled_time) LIKE ?
+                            """, (*linked_ids, today_prefix))
+                            today_completed = cursor.fetchone()[0]
+                            if today_completed >= eff_daily_limit:
+                                tomorrow_start = (now_dt + timedelta(days=1)).replace(
+                                    hour=0, minute=0, second=0, microsecond=0
+                                )
+                                next_slot = distributor._calculate_next_post_time(
+                                    schedule_str=sched_str,
+                                    random_delay_minutes=int(latest_camp.get("random_delay_minutes") or 10),
+                                    profile_id=cand_profile_id,
+                                    cursor=cursor,
+                                    min_interval_minutes=max(cooldown_mins, eff_min_interval or 0),
+                                    earliest_allowed_time=tomorrow_start,
+                                    enforce_farm_stagger=True,
+                                    daily_limit=eff_daily_limit,
+                                )
+                                if next_slot:
+                                    cursor.execute(
+                                        "UPDATE upload_tasks SET scheduled_time = ? WHERE id = ?",
+                                        (next_slot, cand["id"]),
+                                    )
+                                    conn.commit()
+                                    log_event(
+                                        "INFO",
+                                        f"[UPLOAD WORKER] 📅 Profile '{cand['gpm_id']}' đã đạt giới hạn ngày ({today_completed}/{eff_daily_limit} video). Tự động dời Task #{cand['id']} sang khung giờ ngày mới: {next_slot}.",
+                                    )
+                                continue
+                    except Exception as e_dl:
+                        log_event("WARNING", f"[UPLOAD WORKER] Lỗi kiểm tra Daily Limit cho Task #{cand['id']}: {e_dl}")
+
+                # C2. Giãn cách tối thiểu liên trình duyệt (Cross-Browser Cooldown Guard):
+                cursor.execute(f"""
+                    SELECT ut.uploaded_at, gp.name FROM upload_tasks ut
+                    JOIN gpm_profiles gp ON ut.gpm_profile_id = gp.id
+                    WHERE ut.gpm_profile_id IN ({ph_linked}) AND ut.status = 'completed' AND ut.uploaded_at IS NOT NULL
+                    ORDER BY ut.uploaded_at DESC LIMIT 1
+                """, tuple(linked_ids))
+                last_upload = cursor.fetchone()
+                if last_upload and last_upload["uploaded_at"]:
+                    try:
+                        last_uploaded_dt = datetime.strptime(last_upload["uploaded_at"], "%Y-%m-%d %H:%M:%S")
+                        elapsed_minutes = (now_dt - last_uploaded_dt).total_seconds() / 60.0
+                        if elapsed_minutes < cooldown_mins:
+                            postpone_minutes = int(cooldown_mins - elapsed_minutes) + random.randint(1, 5)
+                            new_time = (now_dt + timedelta(minutes=postpone_minutes)).strftime("%Y-%m-%d %H:%M:%S")
+                            cursor.execute("UPDATE upload_tasks SET scheduled_time = ? WHERE id = ?", (new_time, cand["id"]))
+                            conn.commit()
+                            log_event("WARNING", f"[UPLOAD WORKER] 🛡️ Kênh của profile '{cand['gpm_id']}' vừa đăng clip qua '{last_upload['name']}' lúc {last_upload['uploaded_at']} (cách đây {int(elapsed_minutes)}p). Giãn cách an toàn tối thiểu {cooldown_mins}p: Tự động lùi Task #{cand['id']} tới {new_time}.")
+                            continue
+                    except Exception:
+                        pass
+
+                # Chốt chặn kiểm tra file video render thực tế trên đĩa (tránh mở GPM vô ích nếu file hỏng/rỗng)
+                video_path = cand["rendered_path"]
+                if not video_path or not os.path.exists(video_path) or os.path.getsize(video_path) < 1024:
+                    err_text = f"File video không tồn tại hoặc bị lỗi rỗng (<1KB): {video_path}"
+                    log_event("ERROR", f"[UPLOAD WORKER] Hủy Task #{cand['id']}: {err_text}")
+                    cursor.execute("UPDATE upload_tasks SET status = 'failed', error_message = ? WHERE id = ?", (err_text, cand["id"]))
+                    conn.commit()
+                    continue
+
+                # Profile này an toàn và đủ điều kiện để đăng
+                tasks_to_dispatch.append(cand)
+                dispatched_profiles.add(gpm_id)
+                dispatched_linked_ids.update(linked_ids)
+                if len(tasks_to_dispatch) >= available_slots:
+                    break
+
+            # Khởi chạy đa luồng cho các task đã chọn
+            for task in tasks_to_dispatch:
+                task_id = task["id"]
+                gpm_id = task["gpm_id"]
+                with self._active_upload_lock:
+                    self._active_uploading_profiles.add(gpm_id)
+
+                cursor.execute("""
+                    UPDATE upload_tasks 
+                    SET status = 'processing', processing_started_at = ? 
+                    WHERE id = ?
+                """, (now_str, task_id))
                 conn.commit()
-                continue
 
-            # Profile này an toàn và đủ điều kiện để đăng
-            tasks_to_dispatch.append(cand)
-            dispatched_profiles.add(gpm_id)
-            dispatched_linked_ids.update(linked_ids)
-            if len(tasks_to_dispatch) >= available_slots:
-                break
-
-        # Khởi chạy đa luồng cho các task đã chọn
-        for task in tasks_to_dispatch:
-            task_id = task["id"]
-            gpm_id = task["gpm_id"]
-            with self._active_upload_lock:
-                self._active_uploading_profiles.add(gpm_id)
-
-            cursor.execute("""
-                UPDATE upload_tasks 
-                SET status = 'processing', processing_started_at = ? 
-                WHERE id = ?
-            """, (now_str, task_id))
-            conn.commit()
-
-            # Submit task to worker thread pool
-            self._upload_pool.submit(self._execute_single_upload_task, task)
-
-        conn.close()
+                # Submit task to worker thread pool
+                self._upload_pool.submit(self._execute_single_upload_task, task)
+        finally:
+            conn.close()
 
     def _execute_single_upload_task(self, task: dict):
         """Thực thi một tác vụ tải lên video hoàn chỉnh trong worker thread riêng"""
@@ -1138,46 +1264,78 @@ class BackgroundScheduler:
             with self._active_upload_lock:
                 self._active_uploading_profiles.discard(gpm_id)
     def _process_pending_engagements(self):
-        """Worker quét và thực thi các nhiệm vụ Golden 30-Minute Engagement tới hạn"""
+        """Worker quét và thực thi các nhiệm vụ Golden 30-Minute Engagement tới hạn (có giới hạn quá hạn theo loại tác vụ)"""
         if not self.is_running:
             return
         conn = get_connection()
         cursor = conn.cursor()
-        now_dt = datetime.now()
-        now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
-        cursor.execute('''
-            SELECT et.id, et.task_type, et.gpm_profile_id, gp.gpm_id
-            FROM engagement_tasks et
-            JOIN gpm_profiles gp ON et.gpm_profile_id = gp.id
-            WHERE et.status = 'pending'
-              AND (et.scheduled_time IS NULL OR et.scheduled_time <= ?)
-            ORDER BY et.scheduled_time ASC, et.id ASC
-            LIMIT 5
-        ''', (now_str,))
-        due_tasks = cursor.fetchall()
-        conn.close()
-        if not due_tasks:
-            return
-        from backend.modules.engagement_bot import engagement_bot
-        from backend.modules.tiktok_tracker import is_profile_busy
-        for dt in due_tasks:
-            t_id = dt["id"]
-            t_type = dt["task_type"]
-            g_id = dt["gpm_id"]
-            if is_profile_busy(g_id):
-                continue
-            if t_type == "pin_comment":
-                threading.Thread(
-                    target=engagement_bot.execute_pin_comment_task,
-                    args=(t_id,),
-                    daemon=True
-                ).start()
-                break
-            elif t_type == "reply_comments":
-                threading.Thread(
-                    target=engagement_bot.execute_reply_comments_task,
-                    args=(t_id,),
-                    daemon=True
-                ).start()
-                break
+        try:
+            now_dt = datetime.now()
+            now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+            cursor.execute('''
+                SELECT et.id, et.task_type, et.gpm_profile_id, et.scheduled_time, gp.gpm_id
+                FROM engagement_tasks et
+                JOIN gpm_profiles gp ON et.gpm_profile_id = gp.id
+                WHERE et.status = 'pending'
+                  AND (et.scheduled_time IS NULL OR et.scheduled_time <= ?)
+                ORDER BY et.scheduled_time ASC, et.id ASC
+            ''', (now_str,))
+            due_tasks = [dict(r) for r in cursor.fetchall()]
+            if not due_tasks:
+                return
+
+            # Giới hạn quá hạn hợp lý theo loại tác vụ:
+            # - pin_comment: quá 6 giờ coi như hết cửa sổ Golden 30-Min -> bỏ qua
+            # - reply_comments: vẫn có giá trị trong 48 giờ đầu -> quá 48 giờ mới bỏ qua
+            max_age_hours_map = {
+                "pin_comment": 6,
+                "reply_comments": 48,
+            }
+
+            from backend.modules.engagement_bot import engagement_bot
+            from backend.modules.tiktok_tracker import is_profile_busy
+
+            dispatched = False
+            for dt in due_tasks:
+                t_id = dt["id"]
+                t_type = dt["task_type"]
+                g_id = dt["gpm_id"]
+                sched_str = dt.get("scheduled_time")
+
+                max_hours = max_age_hours_map.get(t_type, 24)
+                if sched_str:
+                    try:
+                        sched_dt = datetime.strptime(sched_str[:19], "%Y-%m-%d %H:%M:%S")
+                        if (now_dt - sched_dt) > timedelta(hours=max_hours):
+                            cursor.execute(
+                                "UPDATE engagement_tasks SET status = 'skipped', error_message = ? WHERE id = ?",
+                                (f"Bỏ qua tự động: Quá hạn cửa sổ tương tác (>{max_hours}h kể từ {sched_str})", t_id),
+                            )
+                            conn.commit()
+                            log_event(
+                                "INFO",
+                                f"[ENGAGEMENT WORKER] ⏭️ Bỏ qua Engagement Task #{t_id} ({t_type}) do quá hạn >{max_hours}h (lịch: {sched_str}).",
+                            )
+                            continue
+                    except Exception:
+                        pass
+
+                if dispatched or is_profile_busy(g_id):
+                    continue
+                if t_type == "pin_comment":
+                    threading.Thread(
+                        target=engagement_bot.execute_pin_comment_task,
+                        args=(t_id,),
+                        daemon=True
+                    ).start()
+                    dispatched = True
+                elif t_type == "reply_comments":
+                    threading.Thread(
+                        target=engagement_bot.execute_reply_comments_task,
+                        args=(t_id,),
+                        daemon=True
+                    ).start()
+                    dispatched = True
+        finally:
+            conn.close()
 scheduler = BackgroundScheduler()

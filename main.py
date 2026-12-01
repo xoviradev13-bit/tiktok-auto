@@ -27,11 +27,58 @@ except ImportError:
 sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
 
 import socket
+import subprocess
 from backend.config import SERVER_HOST, SERVER_PORT
 from backend.database import init_db, log_event
 from backend.logger import get_logger
 
 logger = get_logger("main")
+
+def install_silent_subprocess_guard():
+    """
+    Ngăn chặn triệt để tình trạng Windows Terminal / CMD nháy cửa sổ đen khi app GUI (console=False)
+    gọi các tiến trình con (ffmpeg, ffprobe, node, playwright, yt-dlp...).
+    Tự động gán CREATE_NO_WINDOW cho mọi subprocess.Popen (bao gồm cả thư viện bên thứ 3 và asyncio)
+    trừ các tiến trình GUI thực thụ như GPMLogin.exe.
+    """
+    if sys.platform != "win32":
+        return
+    if getattr(subprocess.Popen.__init__, "_clipflow_silent_wrapped", False):
+        return
+
+    orig_init = subprocess.Popen.__init__
+    CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    CREATE_NEW_CONSOLE = getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010)
+    DETACHED_PROCESS = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+    SKIP_GUI_EXES = ("gpmlogin.exe", "clipflow.exe")
+
+    def _silent_popen_init(self, *pos_args, **kwargs):
+        try:
+            cmd_arg = pos_args[0] if pos_args else kwargs.get("args")
+            first_cmd = ""
+            if isinstance(cmd_arg, (list, tuple)) and cmd_arg:
+                first_cmd = str(cmd_arg[0])
+            elif isinstance(cmd_arg, (str, os.PathLike)):
+                first_cmd = str(cmd_arg).strip().split()[0].strip('"').strip("'")
+            exe_base = os.path.basename(first_cmd).lower()
+
+            if exe_base not in SKIP_GUI_EXES:
+                if len(pos_args) >= 14:
+                    cflags = pos_args[13] or 0
+                    if not (cflags & (CREATE_NO_WINDOW | CREATE_NEW_CONSOLE | DETACHED_PROCESS)):
+                        pos_list = list(pos_args)
+                        pos_list[13] = cflags | CREATE_NO_WINDOW
+                        pos_args = tuple(pos_list)
+                else:
+                    cflags = kwargs.get("creationflags", 0) or 0
+                    if not (cflags & (CREATE_NO_WINDOW | CREATE_NEW_CONSOLE | DETACHED_PROCESS)):
+                        kwargs["creationflags"] = cflags | CREATE_NO_WINDOW
+        except Exception:
+            pass
+        return orig_init(self, *pos_args, **kwargs)
+
+    _silent_popen_init._clipflow_silent_wrapped = True
+    subprocess.Popen.__init__ = _silent_popen_init
 
 def is_port_in_use(port: int, host: str = "127.0.0.1") -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -306,6 +353,7 @@ def acquire_single_instance_lock() -> bool:
     return True
 
 if __name__ == "__main__":
+    install_silent_subprocess_guard()
     if not acquire_single_instance_lock():
         sys.exit(0)
     prevent_windows_sleep()

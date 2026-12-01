@@ -214,11 +214,18 @@ class ProtonVPNController:
         if not debug_address:
             return {"success": False, "message": f"Không thể khởi động profile GPMLogin {profile_id}"}
 
-        cdp_target = debug_address if debug_address.startswith("http") else f"http://{debug_address}"
+        from backend.modules.browser_adapters import connect_over_cdp_resilient
 
         with sync_playwright() as p:
             try:
-                browser = p.chromium.connect_over_cdp(cdp_target)
+                browser = connect_over_cdp_resilient(
+                    p,
+                    debug_address,
+                    profile_id=profile_id,
+                    adapter=adapter,
+                    timeout_ms=25000,
+                    max_attempts=3,
+                )
                 context = browser.contexts[0] if browser.contexts else browser.new_context()
 
                 res = self.switch_country_in_extension(context, country_str)
