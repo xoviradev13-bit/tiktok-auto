@@ -218,11 +218,12 @@ class TikTokTracker:
                         } catch(e) {}
                     }
 
-                    // 4.3. Gọi Aweme Insight API (chuẩn Untitled-8: request 14 ngày, cắt status:2 cuối để lấy đủ 7 ngày đã chốt)
+                    // 4.3. Gọi Aweme Insight API (request 35 ngày, cắt status:2 cuối để lấy đủ 30 ngày đã chốt tính từ hiện tại)
+                    let views30d = null;
                     let views7d = null;
                     try {
                         const typeReq = JSON.stringify([
-                            { insigh_type: "vv_history", days: 14, end_days: 1 },
+                            { insigh_type: "vv_history", days: 35, end_days: 1 },
                             { insigh_type: "follower_num_history", days: 14, end_days: 1 }
                         ]);
                         const tzOffset = -(new Date().getTimezoneOffset()) * 60;
@@ -243,16 +244,21 @@ class TikTokTracker:
                                 }
                             }
                             const vv = iData?.vv_history;
-                            if (Array.isArray(vv)) {
+                            if (Array.isArray(vv) && vv.length > 0) {
                                 let trim = 0;
                                 for (let idx = vv.length - 1; idx >= 0; idx--) {
                                     if (Number(vv[idx]?.status) === 2) trim += 1;
                                     else break;
                                 }
                                 const end = vv.length - trim;
-                                const start = Math.max(0, end - 7);
+                                const start30 = Math.max(0, end - 30);
+                                let sum30 = 0;
+                                for (let idx = start30; idx < end; idx++) sum30 += Number(vv[idx]?.value || 0) || 0;
+                                views30d = sum30;
+
+                                const start7 = Math.max(0, end - 7);
                                 let sum7 = 0;
-                                for (let idx = start; idx < end; idx++) sum7 += Number(vv[idx]?.value || 0) || 0;
+                                for (let idx = start7; idx < end; idx++) sum7 += Number(vv[idx]?.value || 0) || 0;
                                 views7d = sum7;
                             }
                         }
@@ -323,8 +329,8 @@ class TikTokTracker:
                             const u = "/tiktok/creator/manage/item_list/v1/?aid=1988&app_name=tiktok_creator_center&device_platform=web_pc&channel=tiktok_web";
                             const body = {
                                 cursor: 0,
-                                count: 30,
-                                size: 30,
+                                count: 100,
+                                size: 100,
                                 query: {
                                     sort_orders: [{ field_name: "post_time", order: 2 }],
                                     conditions: [],
@@ -352,6 +358,7 @@ class TikTokTracker:
                         userId: authUserId,
                         secUid: authSecUid,
                         followersRaw: followersRaw,
+                        views30d: views30d,
                         views7d: views7d,
                         creatorProgram: creatorProgram,
                         videosRaw: videosRaw
@@ -373,7 +380,11 @@ class TikTokTracker:
                 creator_program = "active"
 
             # Chuẩn hóa danh sách video cào được từ Browser
-            from backend.modules.gpm_profile_reader import parse_video_item_to_dict, sum_video_views_last_7_days
+            from backend.modules.gpm_profile_reader import (
+                parse_video_item_to_dict,
+                sum_video_views_last_30_days,
+                sum_video_views_last_7_days,
+            )
             raw_vids = raw.get("videosRaw") or []
             browser_videos = []
             seen_ids = set()
@@ -382,6 +393,15 @@ class TikTokTracker:
                 if pv and pv["video_id_str"] not in seen_ids:
                     seen_ids.add(pv["video_id_str"])
                     browser_videos.append(pv)
+
+            raw_views_30d = raw.get("views30d")
+            if raw_views_30d is not None:
+                try:
+                    views_30d = int(raw_views_30d)
+                except Exception:
+                    views_30d = sum_video_views_last_30_days(browser_videos)
+            else:
+                views_30d = sum_video_views_last_30_days(browser_videos)
 
             raw_views_7d = raw.get("views7d")
             if raw_views_7d is not None:
@@ -400,6 +420,7 @@ class TikTokTracker:
                 "tiktok_uid": raw.get("userId") if is_logged_in else None,
                 "sec_uid": raw.get("secUid") if is_logged_in else None,
                 "followers": followers if is_logged_in else 0,
+                "views_30d": views_30d if is_logged_in else 0,
                 "views_7d": views_7d if is_logged_in else 0,
                 "creator_program": creator_program if is_logged_in else "unknown",
                 "videos": browser_videos,
@@ -477,54 +498,56 @@ class TikTokTracker:
                         target_th = thresholds.get(plat, 1000)
 
                         conn_p = get_connection()
-                        cur_p = conn_p.cursor()
-                        cur_p.execute("SELECT name, COALESCE(notify_status, 'tracking') as notify_status FROM gpm_profiles WHERE gpm_id = ?", (gpm_id,))
-                        row_p = cur_p.fetchone()
-                        p_name = row_p["name"] if row_p else gpm_id
-                        curr_notify = (row_p["notify_status"] if row_p else "tracking").lower()
+                        try:
+                            cur_p = conn_p.cursor()
+                            cur_p.execute("SELECT name, COALESCE(notify_status, 'tracking') as notify_status FROM gpm_profiles WHERE gpm_id = ?", (gpm_id,))
+                            row_p = cur_p.fetchone()
+                            p_name = row_p["name"] if row_p else gpm_id
+                            curr_notify = (row_p["notify_status"] if row_p else "tracking").lower()
 
-                        cur_p.execute("SELECT MAX(followers_count) as max_f FROM profile_channels WHERE gpm_id = ?", (gpm_id,))
-                        max_f_row = cur_p.fetchone()
-                        max_ch_f = max_f_row["max_f"] if max_f_row and max_f_row["max_f"] is not None else 0
-                        effective_f = max(f_count, max_ch_f)
+                            cur_p.execute("SELECT MAX(followers_count) as max_f FROM profile_channels WHERE gpm_id = ?", (gpm_id,))
+                            max_f_row = cur_p.fetchone()
+                            max_ch_f = max_f_row["max_f"] if max_f_row and max_f_row["max_f"] is not None else 0
+                            effective_f = max(f_count, max_ch_f)
 
-                        is_eligible = 1 if effective_f >= target_th else 0
-                        new_notify = curr_notify
-                        should_alert = False
-                        if is_eligible == 1 and curr_notify == 'tracking':
-                            should_alert = True
-                            new_notify = 'sent'
+                            is_eligible = 1 if effective_f >= target_th else 0
+                            new_notify = curr_notify
+                            should_alert = False
+                            if is_eligible == 1 and curr_notify == 'tracking':
+                                should_alert = True
+                                new_notify = 'sent'
 
-                        cur_p.execute("""
-                            UPDATE gpm_profiles SET
-                                platform = ?,
-                                channel_handle = COALESCE(NULLIF(?, ''), channel_handle),
-                                fb_page_id = COALESCE(NULLIF(?, ''), fb_page_id),
-                                tiktok_username = COALESCE(NULLIF(?, ''), tiktok_username),
-                                tiktok_nickname = COALESCE(NULLIF(?, ''), tiktok_nickname),
-                                tiktok_uid = COALESCE(NULLIF(?, ''), tiktok_uid),
-                                followers_count = ?,
-                                eligible_10k = ?,
-                                notify_status = ?,
-                                last_checked = datetime('now', 'localtime'),
-                                status = 'active',
-                                status_reason = ?
-                            WHERE gpm_id = ?
-                        """, (
-                            plat,
-                            session_result.get("channel_handle") or (session_result.get("username") if plat == 'youtube' else ''),
-                            session_result.get("fb_page_id") or (session_result.get("username") if plat == 'facebook' else ''),
-                            session_result.get("username") or "",
-                            session_result.get("nickname") or "",
-                            session_result.get("user_id") or "",
-                            f_count,
-                            is_eligible,
-                            new_notify,
-                            session_result.get("message") or "Đã kết nối phiên đăng nhập",
-                            gpm_id
-                        ))
-                        conn_p.commit()
-                        conn_p.close()
+                            cur_p.execute("""
+                                UPDATE gpm_profiles SET
+                                    platform = ?,
+                                    channel_handle = COALESCE(NULLIF(?, ''), channel_handle),
+                                    fb_page_id = COALESCE(NULLIF(?, ''), fb_page_id),
+                                    tiktok_username = COALESCE(NULLIF(?, ''), tiktok_username),
+                                    tiktok_nickname = COALESCE(NULLIF(?, ''), tiktok_nickname),
+                                    tiktok_uid = COALESCE(NULLIF(?, ''), tiktok_uid),
+                                    followers_count = ?,
+                                    eligible_10k = ?,
+                                    notify_status = ?,
+                                    last_checked = datetime('now', 'localtime'),
+                                    status = 'active',
+                                    status_reason = ?
+                                WHERE gpm_id = ?
+                            """, (
+                                plat,
+                                session_result.get("channel_handle") or (session_result.get("username") if plat == 'youtube' else ''),
+                                session_result.get("fb_page_id") or (session_result.get("username") if plat == 'facebook' else ''),
+                                session_result.get("username") or "",
+                                session_result.get("nickname") or "",
+                                session_result.get("user_id") or "",
+                                f_count,
+                                is_eligible,
+                                new_notify,
+                                session_result.get("message") or "Đã kết nối phiên đăng nhập",
+                                gpm_id
+                            ))
+                            conn_p.commit()
+                        finally:
+                            conn_p.close()
 
                         if should_alert:
                             log_event("INFO", f"🎉 [TIKTOK TRACKER] Profile [{plat.upper()}] {p_name} đạt {effective_f:,} (ngưỡng {target_th:,})! Gửi cảnh báo Telegram...")
@@ -556,14 +579,16 @@ class TikTokTracker:
                     t_uid = session_result.get("tiktok_uid") or session_result.get("user_id") or ""
                     s_uid = session_result.get("sec_uid") or ""
                     f_count = session_result.get("followers", 0)
-                    v_7d = session_result.get("views_7d", 0)
+                    v_30d = session_result.get("views_30d")
+                    if v_30d is None:
+                        v_30d = session_result.get("views_7d", 0)
                     cp_status = session_result.get("creator_program")
                     if not cp_status:
                         cp_status = "active" if f_count >= 10000 else "ineligible"
                     update_res = metrics_tracker.update_profile_stats(
                         gpm_id=gpm_id,
                         followers=f_count,
-                        total_views=v_7d,
+                        total_views=v_30d,
                         username=u_name,
                         nickname=n_name,
                         tiktok_uid=t_uid,
@@ -577,10 +602,12 @@ class TikTokTracker:
                     try:
                         from backend.modules.channel_evaluator import upsert_profile_videos, recalculate_profile_flop
                         conn_z = get_connection()
-                        cur_z = conn_z.cursor()
-                        cur_z.execute("SELECT id FROM gpm_profiles WHERE gpm_id = ?", (gpm_id,))
-                        row_z = cur_z.fetchone()
-                        conn_z.close()
+                        try:
+                            cur_z = conn_z.cursor()
+                            cur_z.execute("SELECT id FROM gpm_profiles WHERE gpm_id = ?", (gpm_id,))
+                            row_z = cur_z.fetchone()
+                        finally:
+                            conn_z.close()
                         if row_z:
                             if z_videos:
                                 upsert_profile_videos(row_z["id"], z_videos)
@@ -588,7 +615,7 @@ class TikTokTracker:
                     except Exception as ze:
                         log_event("WARNING", f"Lỗi lưu video & tính Flop (ZeroRAM) cho {gpm_id}: {ze}")
 
-                    log_event("INFO", f"✅ [ZeroRAM] {gpm_id}: @{u_name} ({n_name}, uid={t_uid}) - {f_count:,} followers ({v_7d:,} views 7d, KHÔNG MỞ BROWSER)")
+                    log_event("INFO", f"✅ [ZeroRAM] {gpm_id}: @{u_name} ({n_name}, uid={t_uid}) - {f_count:,} followers ({v_30d:,} views 30d, KHÔNG MỞ BROWSER)")
                     return {
                         "success": True,
                         "is_logged_in": True,
@@ -598,7 +625,8 @@ class TikTokTracker:
                         "tiktok_uid": t_uid,
                         "sec_uid": s_uid,
                         "followers": f_count,
-                        "views_7d": v_7d,
+                        "views_30d": v_30d,
+                        "views_7d": session_result.get("views_7d", 0),
                         "eligible_10k": update_res.get("eligible_10k", False),
                         "scan_method": "gpm_profile_disk",
                         "message": f"[ZeroRAM] @{u_name} ({f_count:,} followers)"
@@ -716,6 +744,7 @@ class TikTokTracker:
                             "tiktok_uid": metrics.get("tiktok_uid"),
                             "sec_uid": metrics.get("sec_uid"),
                             "followers": followers,
+                            "views_30d": metrics.get("views_30d", 0),
                             "views_7d": metrics.get("views_7d", 0),
                             "creator_program": metrics.get("creator_program"),
                             "videos": metrics.get("videos") or [],
@@ -753,13 +782,13 @@ class TikTokTracker:
                 if not cp_status:
                     cp_status = "active" if f_count >= 10000 else "ineligible"
                 b_videos = result.get("videos") or []
-                from backend.modules.gpm_profile_reader import sum_video_views_last_7_days
-                b_views_7d = int(result.get("views_7d") if result.get("views_7d") is not None else sum_video_views_last_7_days(b_videos))
+                from backend.modules.gpm_profile_reader import sum_video_views_last_30_days
+                b_views_30d = int(result.get("views_30d") if result.get("views_30d") is not None else sum_video_views_last_30_days(b_videos))
 
                 update_res = metrics_tracker.update_profile_stats(
                     gpm_id=gpm_id,
                     followers=f_count,
-                    total_views=b_views_7d,
+                    total_views=b_views_30d,
                     username=u_name,
                     nickname=n_name,
                     tiktok_uid=t_uid,
@@ -773,10 +802,12 @@ class TikTokTracker:
                 try:
                     from backend.modules.channel_evaluator import upsert_profile_videos, recalculate_profile_flop
                     conn_b = get_connection()
-                    cur_b = conn_b.cursor()
-                    cur_b.execute("SELECT id FROM gpm_profiles WHERE gpm_id = ?", (gpm_id,))
-                    row_b = cur_b.fetchone()
-                    conn_b.close()
+                    try:
+                        cur_b = conn_b.cursor()
+                        cur_b.execute("SELECT id FROM gpm_profiles WHERE gpm_id = ?", (gpm_id,))
+                        row_b = cur_b.fetchone()
+                    finally:
+                        conn_b.close()
                     if row_b:
                         if b_videos:
                             upsert_profile_videos(row_b["id"], b_videos)
@@ -784,7 +815,7 @@ class TikTokTracker:
                 except Exception as be:
                     log_event("WARNING", f"Lỗi lưu video & tính Flop (Browser) cho {gpm_id}: {be}")
 
-                log_event("INFO", f"✅ [Browser] Đã quét GPM profile {gpm_id}: @{u_name} ({n_name}, uid={t_uid}) - {f_count:,} followers (Đủ 10K: {update_res.get('eligible_10k')})")
+                log_event("INFO", f"✅ [Browser] Đã quét GPM profile {gpm_id}: @{u_name} ({n_name}, uid={t_uid}) - {f_count:,} followers ({b_views_30d:,} views 30d, Đủ 10K: {update_res.get('eligible_10k')})")
                 return {
                     "success": True,
                     "is_logged_in": True,
@@ -794,6 +825,8 @@ class TikTokTracker:
                     "tiktok_uid": t_uid,
                     "sec_uid": s_uid,
                     "followers": f_count,
+                    "views_30d": b_views_30d,
+                    "views_7d": result.get("views_7d", 0),
                     "eligible_10k": update_res.get("eligible_10k", False),
                     "scan_method": "browser_cdp",
                     "message": f"[Browser] Cập nhật thành công: @{u_name} ({f_count:,} followers)"
@@ -867,15 +900,18 @@ class TikTokTracker:
 
         # Đọc cấu hình max_workers nếu không truyền vào
         if max_workers is None:
+            conn_w = None
             try:
                 conn_w = get_connection()
                 cur_w = conn_w.cursor()
                 cur_w.execute("SELECT value FROM settings WHERE key = 'profile_sync_concurrent_workers'")
                 row_w = cur_w.fetchone()
-                conn_w.close()
                 max_workers = int(row_w["value"]) if row_w and row_w["value"] else 3
             except Exception:
                 max_workers = 3
+            finally:
+                if conn_w is not None:
+                    conn_w.close()
         max_workers = max(1, min(10, max_workers))
 
         # Tự động đồng bộ với GPMLogin trước khi quét để thêm profile mới, cập nhật group và xóa profile đã bị xóa trên GPM
@@ -891,33 +927,35 @@ class TikTokTracker:
 
                 if active_gpm_list and not run_cancel.is_set():
                     conn_sync = get_connection()
-                    cursor_sync = conn_sync.cursor()
-                    active_ids = set()
-                    for p in active_gpm_list:
-                        active_ids.add(p["id"])
-                        g_id = str(p.get("group_id") or p.get("groupId") or "").strip()
-                        g_name = str(p.get("group_name") or p.get("groupName") or p.get("group") or "").strip()
-                        if not g_name and g_id in group_map:
-                            g_name = group_map[g_id]
-                        cursor_sync.execute('''
-                            INSERT INTO gpm_profiles (gpm_id, name, raw_proxy, group_id, group_name)
-                            VALUES (?, ?, ?, ?, ?)
-                            ON CONFLICT(gpm_id) DO UPDATE SET
-                                name = excluded.name,
-                                raw_proxy = excluded.raw_proxy,
-                                group_id = COALESCE(NULLIF(excluded.group_id, ''), gpm_profiles.group_id, ''),
-                                group_name = COALESCE(NULLIF(excluded.group_name, ''), gpm_profiles.group_name, '')
-                        ''', (p["id"], p["name"], p["raw_proxy"], g_id, g_name))
+                    try:
+                        cursor_sync = conn_sync.cursor()
+                        active_ids = set()
+                        for p in active_gpm_list:
+                            active_ids.add(p["id"])
+                            g_id = str(p.get("group_id") or p.get("groupId") or "").strip()
+                            g_name = str(p.get("group_name") or p.get("groupName") or p.get("group") or "").strip()
+                            if not g_name and g_id in group_map:
+                                g_name = group_map[g_id]
+                            cursor_sync.execute('''
+                                INSERT INTO gpm_profiles (gpm_id, name, raw_proxy, group_id, group_name)
+                                VALUES (?, ?, ?, ?, ?)
+                                ON CONFLICT(gpm_id) DO UPDATE SET
+                                    name = excluded.name,
+                                    raw_proxy = excluded.raw_proxy,
+                                    group_id = COALESCE(NULLIF(excluded.group_id, ''), gpm_profiles.group_id, ''),
+                                    group_name = COALESCE(NULLIF(excluded.group_name, ''), gpm_profiles.group_name, '')
+                            ''', (p["id"], p["name"], p["raw_proxy"], g_id, g_name))
 
-                    # Xóa các profile trong DB mà không còn tồn tại trên GPMLogin
-                    cursor_sync.execute("SELECT gpm_id, name FROM gpm_profiles")
-                    for db_p in cursor_sync.fetchall():
-                        if db_p["gpm_id"] not in active_ids:
-                            cursor_sync.execute("DELETE FROM gpm_profiles WHERE gpm_id = ?", (db_p["gpm_id"],))
-                            log_event("INFO", f"[AUTO-SYNC] Đã xóa profile '{db_p['name']}' ({db_p['gpm_id']}) do không còn trên GPMLogin.")
+                        # Xóa các profile trong DB mà không còn tồn tại trên GPMLogin
+                        cursor_sync.execute("SELECT gpm_id, name FROM gpm_profiles")
+                        for db_p in cursor_sync.fetchall():
+                            if db_p["gpm_id"] not in active_ids:
+                                cursor_sync.execute("DELETE FROM gpm_profiles WHERE gpm_id = ?", (db_p["gpm_id"],))
+                                log_event("INFO", f"[AUTO-SYNC] Đã xóa profile '{db_p['name']}' ({db_p['gpm_id']}) do không còn trên GPMLogin.")
 
-                    conn_sync.commit()
-                    conn_sync.close()
+                        conn_sync.commit()
+                    finally:
+                        conn_sync.close()
         except Exception as sync_err:
             log_event("WARNING", f"[TIKTOK TRACKER] Bỏ qua tự động đồng bộ trước khi quét: {sync_err}")
 
@@ -940,10 +978,12 @@ class TikTokTracker:
                 return {"success": True, "total": 0, "scanned_count": 0, "success_count": 0, "cancelled": True, "results": [], "message": cancel_msg}
 
             conn = get_connection()
-            cursor = conn.cursor()
-            cursor.execute("SELECT id, gpm_id, name, tiktok_username, followers_count FROM gpm_profiles ORDER BY id ASC")
-            profiles = [dict(r) for r in cursor.fetchall()]
-            conn.close()
+            try:
+                cursor = conn.cursor()
+                cursor.execute("SELECT id, gpm_id, name, tiktok_username, followers_count FROM gpm_profiles ORDER BY id ASC")
+                profiles = [dict(r) for r in cursor.fetchall()]
+            finally:
+                conn.close()
 
             if not profiles:
                 _scan_progress = {

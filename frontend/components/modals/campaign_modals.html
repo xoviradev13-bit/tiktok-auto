@@ -652,22 +652,33 @@
                             Chiến dịch nuôi nick độc lập: <strong>KHÔNG tải video YouTube, KHÔNG edit/render, KHÔNG đăng bài</strong>. Hệ thống chỉ tự động mở GPM Profile để lướt TikTok theo lịch.
                         </small>
                         <div id="campaignWarmupOnlyOptions" class="campaign-warmup-only-options" style="display:none; margin-top:12px; margin-left:25px; padding-top:10px; border-top:1px dashed rgba(234,179,8,0.25);">
-                            <div style="display:flex; align-items:center; gap:10px; margin-bottom:8px; flex-wrap:wrap;">
-                                <span style="font-size:11.5px; font-weight:600;"><i class="fa-solid fa-clock text-warning"></i> Thời lượng lướt mỗi phiên:</span>
-                                <select id="campaignWarmupDurationSelect" class="custom-select" style="font-size:11.5px; padding:3px 8px; width:auto; border-radius:6px;">
-                                    <option value="5">5 phút / phiên</option>
-                                    <option value="10" selected>10 phút / phiên (Khuyên dùng)</option>
-                                    <option value="15">15 phút / phiên</option>
-                                    <option value="20">20 phút / phiên</option>
-                                    <option value="30">30 phút / phiên</option>
-                                </select>
-                            </div>
                             <div class="campaign-warmup-only-info">
                                 <span class="campaign-warmup-only-text">
-                                    <i class="fa-solid fa-circle-info"></i> <strong>Cơ chế:</strong> Đến các khung giờ cài đặt ở trên, hệ thống sẽ mở các profile được chọn để lướt feed TikTok For You, xem clip ngẫu nhiên & thả tim nhằm tạo Trust Score & Cookie mà không đăng video nào.
+                                    <i class="fa-solid fa-circle-info"></i> <strong>Cơ chế:</strong> Đến các khung giờ cài đặt ở trên, hệ thống sẽ mở các profile được chọn để lướt feed TikTok For You và xem clip tự nhiên nhằm tạo Trust Score & Cookie mà không đăng video nào.
                                 </span>
                             </div>
                         </div>
+                    </div>
+
+                    <!-- Shared Warm-up Duration (Always visible; applies to both Warm-up + Đăng & Warm-up Only) -->
+                    <div id="campaignWarmupDurationWrap" class="form-group full-width mt-3"
+                        style="background:rgba(56,189,248,0.08); padding:12px 14px; border-radius:var(--radius-md); border:1px solid rgba(56,189,248,0.28);">
+                        <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap;">
+                            <span style="font-size:12px; font-weight:600; color:var(--text-primary);"><i class="fa-solid fa-clock" style="color:#0ea5e9;"></i> Thời lượng lướt mỗi phiên (Warm-up):</span>
+                            <select id="campaignWarmupDurationSelect" class="custom-select" style="font-size:12px; padding:5px 28px 5px 10px; width:auto; border-radius:6px;">
+                                <option value="2">2 phút / phiên</option>
+                                <option value="3">3 phút / phiên</option>
+                                <option value="5">5 phút / phiên</option>
+                                <option value="6">6 phút / phiên</option>
+                                <option value="10" selected>10 phút / phiên</option>
+                                <option value="15">15 phút / phiên</option>
+                                <option value="20">20 phút / phiên</option>
+                                <option value="30">30 phút / phiên</option>
+                            </select>
+                        </div>
+                        <small class="form-hint" style="color:var(--text-muted); font-size:11px; margin-top:4px; display:block;">
+                            Áp dụng chung cho cả <strong>Chế độ Warm-up nick mới</strong> (lướt trước khi đăng) và <strong>Chế độ Chỉ Lướt Nuôi Nick</strong>.
+                        </small>
                     </div>
                 </div>
                 <!-- ================= TAB 6: ENGAGEMENT BOT ================= -->
@@ -1435,22 +1446,33 @@
                             Chiến dịch nuôi nick độc lập: <strong>KHÔNG tải video YouTube, KHÔNG edit/render, KHÔNG đăng bài</strong>. Hệ thống chỉ tự động mở GPM Profile để lướt TikTok theo lịch.
                         </small>
                         <div id="editCampaignWarmupOnlyOptions" class="campaign-warmup-only-options" style="display:none; margin-top:12px; margin-left:25px; padding-top:10px; border-top:1px dashed rgba(234,179,8,0.25);">
-                            <div style="display:flex; align-items:center; gap:10px; margin-bottom:8px; flex-wrap:wrap;">
-                                <span style="font-size:11.5px; font-weight:600;"><i class="fa-solid fa-clock text-warning"></i> Thời lượng lướt mỗi phiên:</span>
-                                <select id="editCampaignWarmupDurationSelect" class="custom-select" style="font-size:11.5px; padding:3px 8px; width:auto; border-radius:6px;">
-                                    <option value="5">5 phút / phiên</option>
-                                    <option value="10" selected>10 phút / phiên (Khuyên dùng)</option>
-                                    <option value="15">15 phút / phiên</option>
-                                    <option value="20">20 phút / phiên</option>
-                                    <option value="30">30 phút / phiên</option>
-                                </select>
-                            </div>
                             <div class="campaign-warmup-only-info">
                                 <span class="campaign-warmup-only-text">
-                                    <i class="fa-solid fa-circle-info"></i> <strong>Cơ chế:</strong> Đến các khung giờ cài đặt ở trên, hệ thống sẽ mở các profile được chọn để lướt feed TikTok For You, xem clip ngẫu nhiên & thả tim nhằm tạo Trust Score & Cookie mà không đăng video nào.
+                                    <i class="fa-solid fa-circle-info"></i> <strong>Cơ chế:</strong> Đến các khung giờ cài đặt ở trên, hệ thống sẽ mở các profile được chọn để lướt feed TikTok For You và xem clip tự nhiên nhằm tạo Trust Score & Cookie mà không đăng video nào.
                                 </span>
                             </div>
                         </div>
+                    </div>
+
+                    <!-- Shared Warm-up Duration (Always visible; applies to both Warm-up + Đăng & Warm-up Only) -->
+                    <div id="editCampaignWarmupDurationWrap" class="form-group full-width mt-3"
+                        style="background:rgba(56,189,248,0.08); padding:12px 14px; border-radius:var(--radius-md); border:1px solid rgba(56,189,248,0.28);">
+                        <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap;">
+                            <span style="font-size:12px; font-weight:600; color:var(--text-primary);"><i class="fa-solid fa-clock" style="color:#0ea5e9;"></i> Thời lượng lướt mỗi phiên (Warm-up):</span>
+                            <select id="editCampaignWarmupDurationSelect" class="custom-select" style="font-size:12px; padding:5px 28px 5px 10px; width:auto; border-radius:6px;">
+                                <option value="2">2 phút / phiên</option>
+                                <option value="3">3 phút / phiên</option>
+                                <option value="5">5 phút / phiên</option>
+                                <option value="6">6 phút / phiên</option>
+                                <option value="10" selected>10 phút / phiên</option>
+                                <option value="15">15 phút / phiên</option>
+                                <option value="20">20 phút / phiên</option>
+                                <option value="30">30 phút / phiên</option>
+                            </select>
+                        </div>
+                        <small class="form-hint" style="color:var(--text-muted); font-size:11px; margin-top:4px; display:block;">
+                            Áp dụng chung cho cả <strong>Chế độ Warm-up nick mới</strong> (lướt trước khi đăng) và <strong>Chế độ Chỉ Lướt Nuôi Nick</strong>.
+                        </small>
                     </div>
                 </div>
                 <!-- ================= TAB 6: ENGAGEMENT BOT ================= -->

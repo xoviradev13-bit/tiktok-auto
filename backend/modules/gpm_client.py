@@ -521,19 +521,22 @@ class GPMClient:
             return None
 
         if invisible is None:
+            conn_s = None
             try:
                 from backend.database import get_connection
                 conn_s = get_connection()
                 cur_s = conn_s.cursor()
                 cur_s.execute("SELECT value FROM settings WHERE key = 'INVISIBLE_BROWSER_AUTOMATION'")
                 row_s = cur_s.fetchone()
-                conn_s.close()
                 if row_s and row_s["value"]:
                     invisible = row_s["value"].lower() in ("true", "1", "yes")
                 else:
                     invisible = os.getenv("INVISIBLE_BROWSER_AUTOMATION", "true").lower() in ("true", "1", "yes")
             except Exception:
                 invisible = True
+            finally:
+                if conn_s is not None:
+                    conn_s.close()
 
         base = self.discover_api_base()
         if not base:
@@ -550,23 +553,31 @@ class GPMClient:
             return None
 
         # Đảm bảo profile được gán đúng Proxy từ ClipFlow DB trước khi mở
+        row = None
+        conn = None
         try:
             from backend.database import get_connection
             conn = get_connection()
             cur = conn.cursor()
             cur.execute("SELECT raw_proxy, country FROM gpm_profiles WHERE gpm_id = ?", (profile_id,))
             row = cur.fetchone()
-            conn.close()
-            if row:
+        except Exception:
+            row = None
+        finally:
+            if conn is not None:
+                conn.close()
+        if row:
+            try:
                 target_proxy = row["raw_proxy"] or ""
                 country = (row["country"] or "").upper()
                 if not target_proxy and country and country != "NONE":
-                    from backend.modules.wireproxy_manager import wireproxy_manager
-                    target_proxy = wireproxy_manager.get_proxy_for_country(country) or ""
+                    from backend.modules.proxy_pool import proxy_pool_manager
+                    item = proxy_pool_manager.get_proxy_for_country(country)
+                    target_proxy = item.raw_proxy_url if item else ""
                 # Luôn đồng bộ proxy (kể cả rỗng "" để gỡ proxy cũ nếu profile chuyển sang Direct)
                 self.update_profile_proxy(profile_id, target_proxy)
-        except Exception:
-            pass
+            except Exception:
+                pass
 
         if _aborted():
             return None

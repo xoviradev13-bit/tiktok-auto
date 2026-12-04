@@ -1683,10 +1683,12 @@ class YouTubeScanner:
             return None
 
         conn = get_connection()
-        cursor = conn.cursor()
-        cursor.execute("SELECT * FROM channels WHERE channel_id = ?", (cid,))
-        row = cursor.fetchone()
-        conn.close()
+        try:
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM channels WHERE channel_id = ?", (cid,))
+            row = cursor.fetchone()
+        finally:
+            conn.close()
 
         existing = dict(row) if row else {}
         ch_url = existing.get("url") or f"https://www.youtube.com/channel/{cid}"
@@ -1737,16 +1739,18 @@ class YouTubeScanner:
 
         # 4. Trả về channel dictionary đã đồng bộ từ database
         conn = get_connection()
-        cursor = conn.cursor()
-        cursor.execute('''
-            SELECT c.*, 
-                (SELECT COUNT(*) FROM videos v WHERE v.channel_id = c.channel_id) as downloaded_count,
-                (SELECT COUNT(*) FROM videos v WHERE v.channel_id = c.channel_id AND v.status = 'rendered') as rendered_count
-            FROM channels c 
-            WHERE c.channel_id = ?
-        ''', (cid,))
-        updated_row = cursor.fetchone()
-        conn.close()
+        try:
+            cursor = conn.cursor()
+            cursor.execute('''
+                SELECT c.*, 
+                    (SELECT COUNT(*) FROM videos v WHERE v.channel_id = c.channel_id) as downloaded_count,
+                    (SELECT COUNT(*) FROM videos v WHERE v.channel_id = c.channel_id AND v.status = 'rendered') as rendered_count
+                FROM channels c 
+                WHERE c.channel_id = ?
+            ''', (cid,))
+            updated_row = cursor.fetchone()
+        finally:
+            conn.close()
 
         if updated_row:
             ch_res = dict(updated_row)

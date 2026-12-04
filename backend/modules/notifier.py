@@ -16,16 +16,19 @@ class TelegramNotifier:
     def get_bot_token(self) -> str:
         """Lấy Telegram Bot Token mới nhất từ settings DB hoặc .env/config"""
         import backend.config as cfg
+        conn = None
         try:
             conn = get_connection()
             cursor = conn.cursor()
             cursor.execute("SELECT value FROM settings WHERE key = 'TELEGRAM_BOT_TOKEN'")
             row = cursor.fetchone()
-            conn.close()
             if row and row["value"] and row["value"].strip():
                 return row["value"].strip()
         except Exception:
             pass
+        finally:
+            if conn is not None:
+                conn.close()
         return os.getenv("TELEGRAM_BOT_TOKEN", self.bot_token or cfg.TELEGRAM_BOT_TOKEN).strip()
 
     def get_channels(self, active_only: bool = True, notification_type: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -38,6 +41,7 @@ class TelegramNotifier:
             - 'daily_report': kênh có bật notify_daily_report = 1
         """
         channels: List[Dict[str, Any]] = []
+        conn = None
         try:
             conn = get_connection()
             cursor = conn.cursor()
@@ -60,19 +64,23 @@ class TelegramNotifier:
             query += " ORDER BY id ASC"
             cursor.execute(query)
             rows = cursor.fetchall()
-            conn.close()
             channels = [dict(r) for r in rows]
         except Exception as e:
             log_event("WARNING", f"Lỗi đọc telegram_channels từ DB: {e}")
+        finally:
+            if conn is not None:
+                conn.close()
 
         # Fallback về TELEGRAM_CHAT_ID cũ nếu bảng telegram_channels hoàn toàn rỗng
         if not channels:
+            conn_fb = None
             try:
-                conn = get_connection()
-                cursor = conn.cursor()
+                conn_fb = get_connection()
+                cursor = conn_fb.cursor()
                 cursor.execute("SELECT COUNT(*) AS cnt FROM telegram_channels")
                 total_cnt = cursor.fetchone()["cnt"]
-                conn.close()
+                conn_fb.close()
+                conn_fb = None
                 if total_cnt == 0:
                     fallback = self.get_fallback_chat_id()
                     if fallback:
@@ -90,22 +98,28 @@ class TelegramNotifier:
                         }]
             except Exception:
                 pass
+            finally:
+                if conn_fb is not None:
+                    conn_fb.close()
 
         return channels
 
     def get_fallback_chat_id(self) -> str:
         """Lấy chat_id từ settings hoặc config làm dự phòng"""
         import backend.config as cfg
+        conn = None
         try:
             conn = get_connection()
             cursor = conn.cursor()
             cursor.execute("SELECT value FROM settings WHERE key = 'TELEGRAM_CHAT_ID'")
             row = cursor.fetchone()
-            conn.close()
             if row and row["value"] and row["value"].strip():
                 return row["value"].strip()
         except Exception:
             pass
+        finally:
+            if conn is not None:
+                conn.close()
         return os.getenv("TELEGRAM_CHAT_ID", self.chat_id or cfg.TELEGRAM_CHAT_ID).strip()
 
     def send_message_to_chat(self, bot_token: str, chat_id: str, text: str) -> Tuple[bool, str]:
@@ -405,83 +419,84 @@ class TelegramNotifier:
             report_date = datetime.now().strftime("%Y-%m-%d")
 
         conn = get_connection()
-        cursor = conn.cursor()
+        try:
+            cursor = conn.cursor()
 
-        # 1. Danh sách chi tiết tác vụ đăng bài trong ngày
-        cursor.execute('''
-            SELECT 
-                ut.id, ut.status, ut.title as task_title, ut.uploaded_at, ut.scheduled_time, 
-                ut.error_message, ut.created_at,
-                v.title as video_title, v.yt_video_id,
-                c.title as yt_channel_title, c.display_name as yt_channel_display_name,
-                gp.name as gpm_name, gp.tiktok_username, gp.gpm_id
-            FROM upload_tasks ut
-            LEFT JOIN videos v ON ut.video_id = v.id
-            LEFT JOIN channels c ON v.channel_id = c.channel_id
-            LEFT JOIN gpm_profiles gp ON ut.gpm_profile_id = gp.id
-            WHERE date(COALESCE(ut.uploaded_at, ut.created_at), 'localtime') = date(?, 'localtime')
-            ORDER BY ut.id DESC
-        ''', (report_date,))
-        tasks_rows = [dict(r) for r in cursor.fetchall()]
+            # 1. Danh sách chi tiết tác vụ đăng bài trong ngày
+            cursor.execute('''
+                SELECT 
+                    ut.id, ut.status, ut.title as task_title, ut.uploaded_at, ut.scheduled_time, 
+                    ut.error_message, ut.created_at,
+                    v.title as video_title, v.yt_video_id,
+                    c.title as yt_channel_title, c.display_name as yt_channel_display_name,
+                    gp.name as gpm_name, gp.tiktok_username, gp.gpm_id
+                FROM upload_tasks ut
+                LEFT JOIN videos v ON ut.video_id = v.id
+                LEFT JOIN channels c ON v.channel_id = c.channel_id
+                LEFT JOIN gpm_profiles gp ON ut.gpm_profile_id = gp.id
+                WHERE date(COALESCE(ut.uploaded_at, ut.created_at), 'localtime') = date(?, 'localtime')
+                ORDER BY ut.id DESC
+            ''', (report_date,))
+            tasks_rows = [dict(r) for r in cursor.fetchall()]
 
-        total_uploads = len(tasks_rows)
-        success_uploads = sum(1 for t in tasks_rows if t.get("status") == "completed")
-        failed_uploads = sum(1 for t in tasks_rows if t.get("status") == "failed")
-        queued_uploads = sum(1 for t in tasks_rows if t.get("status") in ("queued", "processing"))
+            total_uploads = len(tasks_rows)
+            success_uploads = sum(1 for t in tasks_rows if t.get("status") == "completed")
+            failed_uploads = sum(1 for t in tasks_rows if t.get("status") == "failed")
+            queued_uploads = sum(1 for t in tasks_rows if t.get("status") in ("queued", "processing"))
 
-        # 2. Thống kê video YouTube tải & render trong ngày
-        cursor.execute('''
-            SELECT COUNT(*) as downloaded_count 
-            FROM videos 
-            WHERE date(created_at, 'localtime') = date(?, 'localtime')
-        ''', (report_date,))
-        downloaded_count = cursor.fetchone()["downloaded_count"]
+            # 2. Thống kê video YouTube tải & render trong ngày
+            cursor.execute('''
+                SELECT COUNT(*) as downloaded_count 
+                FROM videos 
+                WHERE date(created_at, 'localtime') = date(?, 'localtime')
+            ''', (report_date,))
+            downloaded_count = cursor.fetchone()["downloaded_count"]
 
-        cursor.execute('''
-            SELECT COUNT(*) as rendered_count 
-            FROM videos 
-            WHERE rendered_path IS NOT NULL AND rendered_path != '' 
-              AND date(created_at, 'localtime') = date(?, 'localtime')
-        ''', (report_date,))
-        rendered_count = cursor.fetchone()["rendered_count"]
+            cursor.execute('''
+                SELECT COUNT(*) as rendered_count 
+                FROM videos 
+                WHERE rendered_path IS NOT NULL AND rendered_path != '' 
+                  AND date(created_at, 'localtime') = date(?, 'localtime')
+            ''', (report_date,))
+            rendered_count = cursor.fetchone()["rendered_count"]
 
-        # 3. Thống kê chi phí AI Models trong ngày (từ ai_usage_logs)
-        cursor.execute('''
-            SELECT 
-                provider,
-                model,
-                COUNT(*) as calls,
-                COALESCE(SUM(prompt_tokens), 0) as prompt_tokens,
-                COALESCE(SUM(completion_tokens), 0) as completion_tokens,
-                COALESCE(SUM(total_tokens), 0) as total_tokens,
-                ROUND(COALESCE(SUM(estimated_cost), 0.0), 6) as cost_usd
-            FROM ai_usage_logs
-            WHERE date(created_at, 'localtime') = date(?, 'localtime')
-            GROUP BY provider, model
-            ORDER BY cost_usd DESC
-        ''', (report_date,))
-        ai_rows = [dict(r) for r in cursor.fetchall()]
+            # 3. Thống kê chi phí AI Models trong ngày (từ ai_usage_logs)
+            cursor.execute('''
+                SELECT 
+                    provider,
+                    model,
+                    COUNT(*) as calls,
+                    COALESCE(SUM(prompt_tokens), 0) as prompt_tokens,
+                    COALESCE(SUM(completion_tokens), 0) as completion_tokens,
+                    COALESCE(SUM(total_tokens), 0) as total_tokens,
+                    ROUND(COALESCE(SUM(estimated_cost), 0.0), 6) as cost_usd
+                FROM ai_usage_logs
+                WHERE date(created_at, 'localtime') = date(?, 'localtime')
+                GROUP BY provider, model
+                ORDER BY cost_usd DESC
+            ''', (report_date,))
+            ai_rows = [dict(r) for r in cursor.fetchall()]
 
-        total_ai_calls = sum(r["calls"] for r in ai_rows)
-        total_ai_tokens = sum(r["total_tokens"] for r in ai_rows)
-        total_ai_cost_usd = sum(r["cost_usd"] for r in ai_rows)
-        total_ai_cost_vnd = round(total_ai_cost_usd * 25400, 0)
+            total_ai_calls = sum(r["calls"] for r in ai_rows)
+            total_ai_tokens = sum(r["total_tokens"] for r in ai_rows)
+            total_ai_cost_usd = sum(r["cost_usd"] for r in ai_rows)
+            total_ai_cost_vnd = round(total_ai_cost_usd * 25400, 0)
 
-        # 4. Thống kê nick TikTok & theo dõi 10K
-        cursor.execute('SELECT COUNT(*) as total_profiles FROM gpm_profiles')
-        total_profiles = cursor.fetchone()["total_profiles"]
+            # 4. Thống kê nick TikTok & theo dõi 10K
+            cursor.execute('SELECT COUNT(*) as total_profiles FROM gpm_profiles')
+            total_profiles = cursor.fetchone()["total_profiles"]
 
-        cursor.execute('SELECT COUNT(*) as eligible_10k FROM gpm_profiles WHERE eligible_10k = 1')
-        eligible_10k_count = cursor.fetchone()["eligible_10k"]
+            cursor.execute('SELECT COUNT(*) as eligible_10k FROM gpm_profiles WHERE eligible_10k = 1')
+            eligible_10k_count = cursor.fetchone()["eligible_10k"]
 
-        cursor.execute('SELECT COUNT(*) as tracking_count FROM gpm_profiles WHERE notify_status = "tracking"')
-        tracking_count = cursor.fetchone()["tracking_count"]
+            cursor.execute('SELECT COUNT(*) as tracking_count FROM gpm_profiles WHERE notify_status = "tracking"')
+            tracking_count = cursor.fetchone()["tracking_count"]
 
-        # 5. Kênh YouTube đang theo dõi
-        cursor.execute('SELECT COUNT(*) as total_yt_channels FROM channels WHERE is_active = 1')
-        total_yt_channels = cursor.fetchone()["total_yt_channels"]
-
-        conn.close()
+            # 5. Kênh YouTube đang theo dõi
+            cursor.execute('SELECT COUNT(*) as total_yt_channels FROM channels WHERE is_active = 1')
+            total_yt_channels = cursor.fetchone()["total_yt_channels"]
+        finally:
+            conn.close()
 
         return {
             "report_date": report_date,

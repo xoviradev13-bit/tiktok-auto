@@ -172,15 +172,18 @@ def run_environment_diagnostics() -> Dict[str, Any]:
 
     # 6. AI Providers & Speech-to-Text (Whisper) - Đọc động từ Database & os.environ theo thời gian thực
     db_settings = {}
+    conn = None
     try:
         from backend.database import get_connection
         conn = get_connection()
         cursor = conn.cursor()
         cursor.execute("SELECT key, value FROM settings")
         db_settings = dict(cursor.fetchall())
-        conn.close()
     except Exception:
         pass
+    finally:
+        if conn is not None:
+            conn.close()
 
     deepseek_key = (db_settings.get("DEEPSEEK_API_KEY") or os.getenv("DEEPSEEK_API_KEY") or "").strip()
     gemini_key = (db_settings.get("GEMINI_API_KEY") or os.getenv("GEMINI_API_KEY") or "").strip()

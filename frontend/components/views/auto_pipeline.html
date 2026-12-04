@@ -119,7 +119,7 @@
                 <div class="table-search-box" style="min-width: 280px;">
                     <i class="fa-solid fa-magnifying-glass"></i>
                     <input type="text" id="searchCampaignKeyword" placeholder="Tìm tên chiến dịch, kênh nguồn, nick..."
-                        oninput="filterAndRenderCampaigns()">
+                        oninput="debouncedCall('searchCampaigns', filterAndRenderCampaigns, 120)">
                 </div>
                 <div class="sort-control">
                     <label for="filterCampaignStatus"><i class="fa-solid fa-filter text-cyan"></i> Trạng thái:</label>

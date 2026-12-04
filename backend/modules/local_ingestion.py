@@ -16,21 +16,25 @@ SUPPORTED_VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".flv"}
 
 def is_rss_scan_enabled() -> bool:
     """Kiểm tra xem chế độ tự động quét RSS YouTube có đang bật không"""
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
         cursor.execute("CREATE TABLE IF NOT EXISTS system_settings (key TEXT PRIMARY KEY, value TEXT)")
         cursor.execute("SELECT value FROM system_settings WHERE key = 'rss_scan_enabled'")
         row = cursor.fetchone()
-        conn.close()
         if row:
             return row["value"] == "1"
     except Exception:
         pass
+    finally:
+        if conn is not None:
+            conn.close()
     return True # Mặc định bật nếu chưa cấu hình
 
 def set_rss_scan_enabled(enabled: bool) -> bool:
     """Bật / Tắt chế độ tự động quét RSS YouTube"""
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -40,12 +44,14 @@ def set_rss_scan_enabled(enabled: bool) -> bool:
             ("1" if enabled else "0", "1" if enabled else "0")
         )
         conn.commit()
-        conn.close()
         log_event("INFO", f"Chế độ quét RSS tự động đã được: {'BẬT' if enabled else 'TẮT'}")
         return True
     except Exception as e:
         logger.error(f"Lỗi lưu cấu hình RSS scan: {e}")
         return False
+    finally:
+        if conn is not None:
+            conn.close()
 
 class LocalVideoIngestor:
     """
@@ -85,39 +91,41 @@ class LocalVideoIngestor:
         Thiết lập status = 'downloaded' để chuyển thẳng sang bước Render AI
         """
         conn = get_connection()
-        cursor = conn.cursor()
-        added_count = 0
-        skipped_count = 0
+        try:
+            cursor = conn.cursor()
+            added_count = 0
+            skipped_count = 0
 
-        for path_str in file_paths:
-            path = Path(path_str)
-            if not path.exists():
-                skipped_count += 1
-                continue
+            for path_str in file_paths:
+                path = Path(path_str)
+                if not path.exists():
+                    skipped_count += 1
+                    continue
 
-            # Tạo mã giả lập video_id duy nhất dựa trên tên file + dung lượng
-            hash_input = f"{path.name}_{path.stat().st_size}"
-            pseudo_id = "loc_" + hashlib.md5(hash_input.encode("utf-8")).hexdigest()[:12]
-            title = path.stem.replace("_", " ").replace("-", " ")
+                # Tạo mã giả lập video_id duy nhất dựa trên tên file + dung lượng
+                hash_input = f"{path.name}_{path.stat().st_size}"
+                pseudo_id = "loc_" + hashlib.md5(hash_input.encode("utf-8")).hexdigest()[:12]
+                title = path.stem.replace("_", " ").replace("-", " ")
 
-            try:
-                cursor.execute(
-                    """
-                    INSERT INTO videos (channel_id, yt_video_id, title, original_url, download_path, status)
-                    VALUES (?, ?, ?, ?, ?, 'downloaded')
-                    ON CONFLICT(yt_video_id) DO UPDATE SET 
-                        download_path = excluded.download_path,
-                        status = 'downloaded'
-                    """,
-                    (channel_id, pseudo_id, title, f"file://{path}", str(path.resolve()))
-                )
-                added_count += 1
-            except Exception as e:
-                logger.error(f"Lỗi nạp video {path.name}: {e}")
-                skipped_count += 1
+                try:
+                    cursor.execute(
+                        """
+                        INSERT INTO videos (channel_id, yt_video_id, title, original_url, download_path, status)
+                        VALUES (?, ?, ?, ?, ?, 'downloaded')
+                        ON CONFLICT(yt_video_id) DO UPDATE SET 
+                            download_path = excluded.download_path,
+                            status = 'downloaded'
+                        """,
+                        (channel_id, pseudo_id, title, f"file://{path}", str(path.resolve()))
+                    )
+                    added_count += 1
+                except Exception as e:
+                    logger.error(f"Lỗi nạp video {path.name}: {e}")
+                    skipped_count += 1
 
-        conn.commit()
-        conn.close()
+            conn.commit()
+        finally:
+            conn.close()
 
         log_event("SUCCESS", f"Đã nạp thành công {added_count} video cục bộ vào hệ thống (Bỏ qua: {skipped_count})")
         return {

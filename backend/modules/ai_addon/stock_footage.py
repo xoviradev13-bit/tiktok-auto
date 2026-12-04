@@ -47,12 +47,12 @@ class StockFootageManager:
         from backend.database import get_connection
         pexels_key = os.getenv("PEXELS_API_KEY", "").strip()
         pixabay_key = os.getenv("PIXABAY_API_KEY", "").strip()
+        conn = None
         try:
             conn = get_connection()
             cursor = conn.cursor()
             cursor.execute("SELECT key, value FROM settings WHERE key IN ('PEXELS_API_KEY', 'PIXABAY_API_KEY')")
             rows = cursor.fetchall()
-            conn.close()
             for r in rows:
                 k = r["key"]
                 v = (r["value"] or "").strip()
@@ -62,6 +62,9 @@ class StockFootageManager:
                     pixabay_key = v
         except Exception as e:
             logger.warning(f"Không thể đọc key stock từ DB: {e}")
+        finally:
+            if conn is not None:
+                conn.close()
         return pexels_key, pixabay_key
 
     def search_pexels_video(self, query: str, pexels_key: str, per_page: int = 15, min_duration: float = 0.0) -> Optional[str]:

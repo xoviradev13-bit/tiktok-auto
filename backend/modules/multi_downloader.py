@@ -349,51 +349,68 @@ class MultiPlatformDownloader:
             elif status == "finished":
                 progress_callback(96.0, 0, 0, "", "", "Đang ghép nối âm thanh & hình ảnh (FFmpeg)...", "")
 
-        ydl_opts = {
-            "outtmpl": out_template,
-            "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]/best",
-            "merge_output_format": "mp4",
-            "noplaylist": True,
-            "quiet": True,
-            "no_warnings": True,
-            "socket_timeout": 30,
-            "retries": 3,
-            "fragment_retries": 3,
-            "progress_hooks": [ytdl_progress_hook],
-            "http_headers": {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        from backend.modules.yt_downloader import resolve_cookies_file, mark_cookies_file_invalid, _YOUTUBE_DOMAINS
+        cookies_file = resolve_cookies_file(
+            required_domains=_YOUTUBE_DOMAINS if platform == "youtube" else None
+        )
+
+        def _build_multi_opts(use_cookie_path: Optional[Path]) -> Dict[str, Any]:
+            opts: Dict[str, Any] = {
+                "outtmpl": out_template,
+                "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]/best",
+                "merge_output_format": "mp4",
+                "noplaylist": True,
+                "quiet": True,
+                "no_warnings": True,
+                "socket_timeout": 60,
+                "retries": 3,
+                "fragment_retries": 3,
+                "progress_hooks": [ytdl_progress_hook],
             }
-        }
+            if platform != "youtube":
+                opts["http_headers"] = {
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                }
+            if ffmpeg_bin and os.path.exists(str(ffmpeg_bin)):
+                opts["ffmpeg_location"] = str(ffmpeg_bin)
+            if use_cookie_path:
+                opts["cookiefile"] = str(use_cookie_path)
+            return opts
 
-        if ffmpeg_bin and os.path.exists(str(ffmpeg_bin)):
-            ydl_opts["ffmpeg_location"] = str(ffmpeg_bin)
-
-        cookies_file = Path("cookies.txt")
-        if cookies_file.exists():
-            ydl_opts["cookiefile"] = str(cookies_file.absolute())
+        def _extract_multi(use_cookie_path: Optional[Path]):
+            with yt_dlp.YoutubeDL(_build_multi_opts(use_cookie_path)) as ydl:
+                info = ydl.extract_info(clean_url, download=True)
+                return ydl.prepare_filename(info), info
 
         try:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(clean_url, download=True)
-                filename = ydl.prepare_filename(info)
-                # Nếu file sau merge là mp4
-                base, _ = os.path.splitext(filename)
-                final_mp4 = f"{base}.mp4" if os.path.exists(f"{base}.mp4") else filename
+            try:
+                filename, info = _extract_multi(cookies_file)
+            except Exception as first_err:
+                if cookies_file:
+                    log_event("WARNING", f"Cookies '{cookies_file.name}' không khả dụng ({first_err}); tự động thử tải lại bình thường không dùng cookies.")
+                    filename, info = _extract_multi(None)
+                    mark_cookies_file_invalid(cookies_file)
+                else:
+                    raise
 
-                actual_platform = platform if platform != "generic" else (info.get("extractor_key") or "generic").lower()
-                if progress_callback:
-                    final_size = os.path.getsize(final_mp4) if os.path.exists(final_mp4) else 0
-                    progress_callback(100.0, final_size, final_size, "", "", "Hoàn tất tải video!", info.get("title", ""))
+            # Nếu file sau merge là mp4
+            base, _ = os.path.splitext(filename)
+            final_mp4 = f"{base}.mp4" if os.path.exists(f"{base}.mp4") else filename
 
-                log_event("SUCCESS", f"Tải {actual_platform.upper()} thành công: {os.path.basename(final_mp4)}")
-                return {
-                    "success": True,
-                    "file_path": str(final_mp4),
-                    "title": info.get("title", ""),
-                    "platform": actual_platform,
-                    "duration": info.get("duration", 0),
-                    "video_id": info.get("id"),
-                }
+            actual_platform = platform if platform != "generic" else (info.get("extractor_key") or "generic").lower()
+            if progress_callback:
+                final_size = os.path.getsize(final_mp4) if os.path.exists(final_mp4) else 0
+                progress_callback(100.0, final_size, final_size, "", "", "Hoàn tất tải video!", info.get("title", ""))
+
+            log_event("SUCCESS", f"Tải {actual_platform.upper()} thành công: {os.path.basename(final_mp4)}")
+            return {
+                "success": True,
+                "file_path": str(final_mp4),
+                "title": info.get("title", ""),
+                "platform": actual_platform,
+                "duration": info.get("duration", 0),
+                "video_id": info.get("id"),
+            }
         except Exception as e:
             logger.error(f"Lỗi yt-dlp: {e}")
             return {"success": False, "message": f"yt-dlp Error: {str(e)}"}

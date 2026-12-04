@@ -31,25 +31,27 @@ class AccountWarmupManager:
         - Tuổi tài khoản trong hệ thống (số ngày từ created_at hoặc lần đăng đầu)
         """
         conn = get_connection()
-        cursor = conn.cursor()
+        try:
+            cursor = conn.cursor()
 
-        # 1. Đếm số video đã đăng thành công
-        cursor.execute("""
-            SELECT COUNT(*) FROM upload_tasks
-            WHERE gpm_profile_id = ? AND status = 'completed'
-        """, (profile_id,))
-        completed_count = cursor.fetchone()[0]
+            # 1. Đếm số video đã đăng thành công
+            cursor.execute("""
+                SELECT COUNT(*) FROM upload_tasks
+                WHERE gpm_profile_id = ? AND status = 'completed'
+            """, (profile_id,))
+            completed_count = cursor.fetchone()[0]
 
-        # 2. Lấy ngày tạo profile và lần upload đầu tiên
-        cursor.execute("SELECT gpm_id, name, created_at FROM gpm_profiles WHERE id = ?", (profile_id,))
-        p_row = cursor.fetchone()
-        
-        cursor.execute("""
-            SELECT MIN(uploaded_at) FROM upload_tasks
-            WHERE gpm_profile_id = ? AND status = 'completed' AND uploaded_at IS NOT NULL
-        """, (profile_id,))
-        first_up_row = cursor.fetchone()
-        conn.close()
+            # 2. Lấy ngày tạo profile và lần upload đầu tiên
+            cursor.execute("SELECT gpm_id, name, created_at FROM gpm_profiles WHERE id = ?", (profile_id,))
+            p_row = cursor.fetchone()
+            
+            cursor.execute("""
+                SELECT MIN(uploaded_at) FROM upload_tasks
+                WHERE gpm_profile_id = ? AND status = 'completed' AND uploaded_at IS NOT NULL
+            """, (profile_id,))
+            first_up_row = cursor.fetchone()
+        finally:
+            conn.close()
 
         first_post_time = first_up_row[0] if first_up_row and first_up_row[0] else None
         now = datetime.now()
@@ -79,7 +81,7 @@ class AccountWarmupManager:
             stage_name = "Ngày 1 - 3 (Warm-up làm ấm)"
             daily_limit = 2
             golden_schedule = "11:30, 19:30"
-            warmup_minutes = 12.0  # Lướt feed 12 - 15 phút
+            warmup_minutes = 6.0   # Lướt feed 6 phút
             min_interval_mins = 240  # 4 tiếng
         elif active_days <= 14 or completed_count <= 40:
             stage = "acceleration"
@@ -136,19 +138,69 @@ class AccountWarmupManager:
             f"trong {duration_minutes:.1f} phút (Mục tiêu: Tạo IP Trust & Nạp Cookie hành vi)..."
         )
 
-        # 1. Điều hướng đến trang For You
+        # 1. Điều hướng đến trang For You và chờ UI video/action bar hydrate hoàn tất
+        feed_ready = False
         try:
             current_url = page.url.lower()
             if "tiktok.com" not in current_url or "upload" in current_url or "creator-center" in current_url:
                 page.goto("https://www.tiktok.com/foryou", wait_until="domcontentloaded", timeout=45000)
-                time.sleep(3)
+            for _ in range(25):
+                if stop_signal and stop_signal.is_set():
+                    break
+                if "/login" in (page.url or "").lower():
+                    break
+                try:
+                    hydrated = page.evaluate("""
+                        () => !!document.querySelector('[data-e2e="comment-icon"], [data-e2e="like-icon"], [data-e2e="feed-navigation-next"], video')
+                    """)
+                    if hydrated:
+                        feed_ready = True
+                        break
+                except Exception:
+                    pass
+                time.sleep(0.8)
+            if feed_ready:
+                time.sleep(1.0)
         except Exception as e:
             logger.warning(f"Lỗi khi mở trang TikTok For You: {e}")
+
+        captcha_failed = False
+        try:
+            from backend.modules.tiktok_captcha import try_solve_tiktok_captcha, CAPTCHA_FAIL_MESSAGE
+            if not try_solve_tiktok_captcha(page):
+                captcha_failed = True
+        except Exception as e_cap:
+            logger.warning(f"Bỏ qua giải captcha lúc vào feed: {e_cap}")
+
+        if captcha_failed:
+            log_event("WARNING", f"[WARM-UP FEED] Captcha chưa giải được trên profile '{gpm_profile_id}'. Dừng làm ấm và không chuyển sang đăng.")
+            return {
+                "success": False,
+                "captcha_failed": True,
+                "message": CAPTCHA_FAIL_MESSAGE,
+                "videos_watched": 0,
+                "likes_given": 0,
+                "comments_peeked": 0,
+                "duration_minutes": round((time.time() - start_time) / 60.0, 2),
+            }
+
+        if not feed_ready:
             try:
-                page.goto("https://www.tiktok.com/", wait_until="domcontentloaded", timeout=45000)
-                time.sleep(3)
+                feed_ready = bool(page.evaluate("""
+                    () => !!document.querySelector('[data-e2e="comment-icon"], [data-e2e="like-icon"], [data-e2e="feed-navigation-next"], video')
+                """))
             except Exception:
                 pass
+
+        if not feed_ready:
+            log_event("WARNING", f"[WARM-UP FEED] Trang For You chưa sẵn sàng cho profile '{gpm_profile_id}' — bỏ qua warm-up để tiếp tục bước tiếp theo.")
+            return {
+                "success": False,
+                "videos_watched": 0,
+                "likes_given": 0,
+                "comments_peeked": 0,
+                "duration_minutes": round((time.time() - start_time) / 60.0, 2),
+            }
 
         # 2. Đóng các popup che màn hình (Login prompt, Cookies banner)
         self._dismiss_initial_overlays(page)
@@ -156,12 +208,27 @@ class AccountWarmupManager:
         videos_watched = 0
         likes_given = 0
         comments_peeked = 0
+        captcha_failed = False
 
         # Vòng lặp lướt feed cho tới khi hết thời gian
         while time.time() < end_time:
+            try:
+                if page.is_closed():
+                    break
+            except Exception:
+                break
             if stop_signal and stop_signal.is_set():
                 log_event("INFO", f"[WARM-UP FEED] Nhận tín hiệu dừng sớm sau {videos_watched} video.")
                 break
+
+            try:
+                from backend.modules.tiktok_captcha import try_solve_tiktok_captcha
+                if not try_solve_tiktok_captcha(page):
+                    captcha_failed = True
+                    log_event("WARNING", f"[WARM-UP FEED] Captcha chưa giải được trên profile '{gpm_profile_id}'. Dừng làm ấm và không chuyển sang đăng.")
+                    break
+            except Exception as e_cap:
+                logger.warning(f"Lỗi kiểm tra captcha trong warm-up: {e_cap}")
 
             # Quyết định thời gian xem video hiện tại:
             # 50%: xem ngắn (7 - 12s)
@@ -197,74 +264,82 @@ class AccountWarmupManager:
 
             videos_watched += 1
 
-            # 3. Tương tác tự nhiên (Thả tim ngẫu nhiên ~18% cơ hội)
-            if random.random() < 0.18:
-                try:
-                    like_btn = page.locator('[data-e2e="like-icon"], button[aria-label*="Like"], button[aria-label*="Thích"]').first
-                    if like_btn.is_visible(timeout=800):
-                        like_btn.click()
-                        likes_given += 1
-                        time.sleep(random.uniform(0.8, 1.5))
-                except Exception:
-                    pass
-
-            # 4. Thỉnh thoảng mở xem bình luận (khoảng ~8% cơ hội)
-            if random.random() < 0.08:
-                try:
-                    cmt_icon = page.locator('[data-e2e="comment-icon"]').first
-                    if cmt_icon.is_visible(timeout=800):
-                        cmt_icon.click()
-                        comments_peeked += 1
-                        time.sleep(random.uniform(3.0, 6.0))
-                        # Cuộn nhẹ trong phần bình luận
-                        page.keyboard.press("PageDown")
-                        time.sleep(random.uniform(1.5, 3.0))
-                        # Đóng bình luận
-                        close_cmt = page.locator('[data-e2e="comment-close-icon"], button[aria-label="Close"]').first
-                        if close_cmt.is_visible(timeout=800):
-                            close_cmt.click()
-                        else:
-                            page.keyboard.press("Escape")
-                        time.sleep(1.0)
-                except Exception:
-                    pass
-
+            # Passive watch-only warmup: skip programmatic like/comment clicks to avoid triggering TikTok slider captchas.
             # Kiểm tra và đóng popup nếu xuất hiện giữa chừng
             self._dismiss_initial_overlays(page)
 
-            # 5. Chuyển sang video tiếp theo:
-            # Nhấn phím Mũi tên Xuống (ArrowDown) hoặc PageDown giống hệt người dùng xem TikTok trên máy tính
-            scrolled = False
+            # 5. Chuyển sang video tiếp theo (#column-list-container / feed-navigation-next / ArrowDown)
+            prev_scroll = None
             try:
-                page.keyboard.press("ArrowDown")
-                time.sleep(random.uniform(0.5, 1.2))
-                scrolled = True
+                prev_scroll = page.evaluate("() => document.querySelector('#column-list-container')?.scrollTop ?? window.scrollY")
             except Exception:
                 pass
 
-            if not scrolled or random.random() < 0.2:
+            scrolled = False
+            # Ưu tiên click nút feed-navigation-next hoặc di chuyển chuột vào feed để lăn chuột / ArrowDown
+            if random.random() < 0.45:
                 try:
-                    # Fallback: Click nút chuyển video tiếp theo (mũi tên xuống trên web) hoặc cuộn chuột
-                    next_btn = page.locator('[data-e2e="arrow-right"], button[aria-label*="Next"], button[aria-label*="tiếp"]').first
+                    next_btn = page.locator('[data-e2e="feed-navigation-next"], [data-e2e="arrow-right"], button[aria-label*="Next" i], button[aria-label*="tiếp" i]').first
+                    if next_btn.is_visible(timeout=600):
+                        next_btn.click()
+                        time.sleep(random.uniform(0.6, 1.2))
+                        scrolled = True
+                except Exception:
+                    pass
+
+            if not scrolled:
+                try:
+                    feed_center = page.evaluate("""
+                        () => {
+                            const el = document.querySelector('#column-list-container') || document.querySelector('[data-e2e="feed-video"]');
+                            if (!el) return null;
+                            const r = el.getBoundingClientRect();
+                            return r.width > 0 && r.height > 0 ? [r.left + r.width / 2, r.top + r.height / 2] : null;
+                        }
+                    """)
+                    if feed_center:
+                        page.mouse.move(feed_center[0], feed_center[1])
+                    if random.random() < 0.5:
+                        page.mouse.wheel(0, random.randint(600, 850))
+                    else:
+                        page.keyboard.press("ArrowDown")
+                    time.sleep(random.uniform(0.6, 1.2))
+                except Exception:
+                    pass
+
+            # Verify feed actually advanced; if still at same scrollTop, force wheel / feed-navigation-next
+            try:
+                cur_scroll = page.evaluate("() => document.querySelector('#column-list-container')?.scrollTop ?? window.scrollY")
+                if prev_scroll is not None and cur_scroll is not None and abs(cur_scroll - prev_scroll) < 10:
+                    next_btn = page.locator('[data-e2e="feed-navigation-next"]').first
                     if next_btn.is_visible(timeout=500):
                         next_btn.click()
                     else:
-                        page.mouse.wheel(0, random.randint(450, 750))
-                except Exception:
-                    try:
-                        page.keyboard.press("PageDown")
-                    except Exception:
-                        pass
+                        page.mouse.wheel(0, 750)
+                    time.sleep(random.uniform(0.5, 1.0))
+            except Exception:
+                pass
 
             # Đóng các popup có thể kích hoạt sau khi chuyển video
             self._dismiss_initial_overlays(page)
 
         total_elapsed_minutes = (time.time() - start_time) / 60.0
+        if captcha_failed:
+            from backend.modules.tiktok_captcha import CAPTCHA_FAIL_MESSAGE
+            return {
+                "success": False,
+                "captcha_failed": True,
+                "message": CAPTCHA_FAIL_MESSAGE,
+                "videos_watched": videos_watched,
+                "likes_given": likes_given,
+                "comments_peeked": comments_peeked,
+                "duration_minutes": round(total_elapsed_minutes, 2),
+            }
+
         log_event(
             "SUCCESS",
-            f"✅ [WARM-UP HOÀN THÀNH] Profile '{gpm_profile_id}' đã lướt {videos_watched} video "
-            f"({likes_given} likes, {comments_peeked} lượt xem cmt) trong {total_elapsed_minutes:.1f} phút. "
-            f"Cookie & IP Trust đã sẵn sàng cho luồng đăng bài!"
+            f"✅ [WARM-UP HOÀN THÀNH] Profile '{gpm_profile_id}' đã lướt xem thụ động {videos_watched} video "
+            f"trong {total_elapsed_minutes:.1f} phút. Cookie & IP Trust đã sẵn sàng cho luồng đăng bài!"
         )
 
         return {
@@ -326,9 +401,11 @@ class AccountWarmupManager:
         except Exception:
             pass
 
-        # 4. Phím Escape
+        # 4. Chỉ nhấn Escape khi phát hiện có overlay/dialog cần đóng (tránh mất focus khỏi player feed)
         try:
-            page.keyboard.press("Escape")
+            has_dialog = page.evaluate("() => !!document.querySelector('div[role=\"dialog\"], [data-e2e=\"modal-close-inner-button\"]')")
+            if has_dialog:
+                page.keyboard.press("Escape")
         except Exception:
             pass
 

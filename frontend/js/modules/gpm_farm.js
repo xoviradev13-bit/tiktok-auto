@@ -1019,8 +1019,8 @@ function renderGpmProfilesTable() {
                 ? `<span class="badge" style="background:rgba(99,102,241,0.14); color:#818cf8; border:1px solid rgba(99,102,241,0.28); font-size:11px; font-weight:600; padding:2px 7px; border-radius:6px; max-width:130px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; display:inline-block;" title="${escapeHtml(grpName)}"><i class="fa-solid fa-users-rectangle" style="font-size:9.5px; margin-right:3px;"></i>${escapeHtml(grpName)}</span>`
                 : `<span class="text-muted" style="font-size:11px; opacity:0.6;">—</span>`;
 
-            const totViews = Number(p.total_views) || 0;
-            const viewsTooltip = `📊 Tổng lượt xem trong 7 ngày gần nhất: ${totViews.toLocaleString('vi-VN')} views`;
+            const totViews = Number(p.views_30d !== undefined && p.views_30d !== null ? p.views_30d : (p.total_views || 0)) || 0;
+            const viewsTooltip = `📊 Tổng lượt xem trong 30 ngày gần nhất (từ hôm nay lùi về 30 ngày trước): ${totViews.toLocaleString('vi-VN')} views`;
             const viewsDisplay = `
                 <div class="has-tooltip tooltip-top" data-tooltip="${escapeHtml(viewsTooltip)}" style="display:inline-flex; align-items:baseline; gap:2px;">
                     <strong style="font-size:13.5px; color:#38bdf8;">
@@ -2111,7 +2111,7 @@ async function saveProfileUsernameFromModal(btn) {
         if (countryVal === 'NONE') {
             showToast('🌐 Đã cập nhật profile & gỡ bỏ Proxy (Dùng IP mạng trực tiếp)!', 'info');
         } else if (dataU.wireproxy_assigned) {
-            showToast(`⚡ Đã gán WireGuard SOCKS5 [${countryVal}] (${dataU.proxy_url}) vào GPMLogin!`, 'success');
+            showToast(`⚡ Đã gán IP Proxy [${countryVal}] (${dataU.proxy_url}) vào GPMLogin!`, 'success');
         } else {
             showToast('✅ Đã lưu thay đổi thông tin profile thành công!', 'success');
         }
@@ -2561,11 +2561,24 @@ async function saveFollowerSchedulerSettings(btn) {
 window.saveFollowerSchedulerSettings = saveFollowerSchedulerSettings;
 
 // 5. Upload Modal
-function openUploadModal(videoId, specificPath = null) {
+async function openUploadModal(videoId, specificPath = null) {
     if (window.LicenseManager && !window.LicenseManager.requireLicense('Đăng Video Lên Nick')) {
         return;
     }
-    const video = cachedVideos.find(v => v.id == videoId || v.yt_video_id === videoId);
+
+    let video = (cachedVideos || []).find(v => v.id == videoId || v.yt_video_id === videoId);
+    if (!video) {
+        try {
+            const vRes = await fetch('/api/video/list?sync=false&_t=' + Date.now());
+            const vData = await vRes.json();
+            if (Array.isArray(vData)) {
+                cachedVideos = vData;
+                video = cachedVideos.find(v => v.id == videoId || v.yt_video_id === videoId);
+            }
+        } catch (e) {
+            console.warn('Auto-load video list for upload modal failed:', e);
+        }
+    }
     if (!video) {
         showToast('Không tìm thấy thông tin video!', 'warning');
         return;
@@ -2595,12 +2608,25 @@ function openUploadModal(videoId, specificPath = null) {
         return;
     }
 
+    if (!cachedGpmProfiles || cachedGpmProfiles.length === 0) {
+        try {
+            const pRes = await fetch('/api/gpm/profiles?_t=' + Date.now());
+            const pData = await pRes.json();
+            if (Array.isArray(pData)) {
+                cachedGpmProfiles = pData;
+            }
+        } catch (e) {
+            console.warn('Auto-load profiles for upload modal failed:', e);
+        }
+    }
+
     const select = document.getElementById('modalProfileSelect');
-    if (cachedGpmProfiles.length === 0) {
-        showToast('Vui lòng đồng bộ danh sách trước!', 'warning');
+    if (!cachedGpmProfiles || cachedGpmProfiles.length === 0) {
+        showToast('Vui lòng đồng bộ danh sách Profile trước!', 'warning');
         return;
     }
 
+    const prevSelected = select ? select.value : '';
     select.innerHTML = cachedGpmProfiles.map(p => {
         const pName = (p.name || `Profile ${p.gpm_id}`).trim();
         const ttUser = p.tiktok_username ? (p.tiktok_username.startsWith('@') ? p.tiktok_username : '@' + p.tiktok_username) : (p.tiktok_nickname || 'Chưa gắn TikTok');
@@ -2609,41 +2635,63 @@ function openUploadModal(videoId, specificPath = null) {
         const displayLabel = fullLabel.length > maxLen ? fullLabel.substring(0, maxLen - 3) + '...' : fullLabel;
         return `<option value="${p.gpm_id}" title="${escapeHtml(fullLabel)}">${escapeHtml(displayLabel)}</option>`;
     }).join('');
+    if (prevSelected && Array.from(select.options).some(o => o.value === prevSelected)) {
+        select.value = prevSelected;
+    }
 
-    document.getElementById('modalVideoPath').value = targetPath;
-    document.getElementById('modalVideoTitle').value = video.ai_title || video.title;
-    if (video.ai_tags && document.getElementById('modalVideoTags')) {
-        document.getElementById('modalVideoTags').value = video.ai_tags;
+    const btn = document.getElementById('btnConfirmUpload');
+    if (!_uploadAbortController) {
+        document.getElementById('modalVideoPath').value = targetPath;
+        document.getElementById('modalVideoTitle').value = video.ai_title || video.title;
+        if (video.ai_tags && document.getElementById('modalVideoTags')) {
+            document.getElementById('modalVideoTags').value = video.ai_tags;
+        }
+        if (btn) {
+            btn.removeAttribute('data-running');
+            btn.className = 'btn btn-primary';
+            btn.innerHTML = '<i class="fa-solid fa-paper-plane"></i> Bắt Đầu Đăng Bài';
+        }
+    } else if (btn) {
+        btn.setAttribute('data-running', 'true');
+        btn.className = 'btn btn-danger';
+        btn.innerHTML = '<i class="fa-solid fa-stop"></i> Dừng Đăng Ngay';
     }
     document.getElementById('uploadModal').classList.add('active');
 }
 
 let _uploadAbortController = null;
+let _uploadCancelByUser = false;
 
 async function stopUploadVideo() {
+    _uploadCancelByUser = true;
     if (_uploadAbortController) {
         _uploadAbortController.abort();
         _uploadAbortController = null;
     }
     try {
         await fetch('/api/tiktok/upload-stop', { method: 'POST' });
-        showToast('🛑 Đã gửi lệnh dừng tiến trình đăng video và đóng trình duyệt!');
+        showToast('🛑 Đã gửi lệnh dừng tiến trình đăng video và đóng trình duyệt!', 'warning');
     } catch (e) {
         showToast('Lỗi gửi lệnh dừng: ' + e.message, true);
     }
 }
 
-function closeUploadModal() {
-    if (_uploadAbortController) {
-        stopUploadVideo();
+async function closeUploadModal(cancelIfRunning = false) {
+    const isRunning = Boolean(_uploadAbortController);
+    if (cancelIfRunning && isRunning) {
+        await stopUploadVideo();
+    } else if (!cancelIfRunning && isRunning) {
+        showToast('⏳ Video vẫn đang tiếp tục đăng trong nền...', 'info');
     }
     const modal = document.getElementById('uploadModal');
     if (modal) modal.classList.remove('active');
-    const btn = document.getElementById('btnConfirmUpload');
-    if (btn) {
-        btn.removeAttribute('data-running');
-        btn.className = 'btn btn-primary';
-        btn.innerHTML = '<i class="fa-solid fa-paper-plane"></i> Bắt Đầu Đăng Bài';
+    if (!isRunning || cancelIfRunning) {
+        const btn = document.getElementById('btnConfirmUpload');
+        if (btn) {
+            btn.removeAttribute('data-running');
+            btn.className = 'btn btn-primary';
+            btn.innerHTML = '<i class="fa-solid fa-paper-plane"></i> Bắt Đầu Đăng Bài';
+        }
     }
 }
 
@@ -2687,8 +2735,10 @@ async function executeUploadVideo() {
         btn.innerHTML = '<i class="fa-solid fa-stop"></i> Dừng Đăng Ngay';
     }
 
-    _uploadAbortController = new AbortController();
-    showToast('🚀 Đang mở trình duyệt profile và upload... (Bấm nút Dừng để hủy)');
+    _uploadCancelByUser = false;
+    const localAbort = new AbortController();
+    _uploadAbortController = localAbort;
+    showToast('🚀 Đang mở trình duyệt profile và upload... (Bấm Hủy hoặc Dừng Đăng Ngay để dừng; bấm × để chạy nền)');
 
     try {
         const res = await fetch('/api/tiktok/upload', {
@@ -2700,23 +2750,33 @@ async function executeUploadVideo() {
                 title: title,
                 tags: tags
             }),
-            signal: _uploadAbortController.signal
+            signal: localAbort.signal
         });
         const data = await res.json();
+        if (_uploadAbortController === localAbort) {
+            _uploadAbortController = null;
+        }
         if (res.ok && data.success) {
             showToast('✅ Đã thực hiện xong lệnh đăng video lên TikTok!', 'success');
-            closeUploadModal();
+            await closeUploadModal(false);
+            if (typeof loadVideos === 'function') loadVideos();
+            if (typeof loadPipelineStatus === 'function') loadPipelineStatus();
+        } else if (data.cancelled || _uploadCancelByUser) {
+            showToast('🛑 Đã dừng tiến trình đăng video!', 'warning');
         } else {
             showToast('Lỗi: ' + (data.detail || data.message || 'Không thể đăng video'), 'error');
         }
     } catch (err) {
-        if (err.name === 'AbortError') {
+        if (err.name === 'AbortError' || _uploadCancelByUser) {
             showToast('🛑 Đã hủy tiến trình đăng video!', 'warning');
         } else {
             showToast('Lỗi kết nối upload: ' + err.message, 'error');
         }
     } finally {
-        _uploadAbortController = null;
+        if (_uploadAbortController === localAbort) {
+            _uploadAbortController = null;
+        }
+        _uploadCancelByUser = false;
         if (btn) {
             btn.removeAttribute('data-running');
             btn.className = 'btn btn-primary';
@@ -3642,11 +3702,10 @@ async function rescanWireguardConfigs(btn) {
         btn.disabled = true;
         btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Đang quét...';
     }
-    showToast('🔄 Đang nạp lại danh sách file IP proxy và WireGuard...', 'info');
+    showToast('🔄 Đang nạp lại danh sách file IP proxy...', 'info');
 
     try {
         await fetch('/api/proxy/rescan', { method: 'POST' });
-        await fetch('/api/vpn/wireproxy/rescan', { method: 'POST' });
         showToast('✅ Đã nạp lại toàn bộ file proxy thành công!', 'success');
         await loadWireguardStatus();
         await loadProxyPool();
@@ -3852,13 +3911,13 @@ function populateProfileDetailData(p) {
             : 'linear-gradient(90deg, #38bdf8, #f59e0b)';
     }
 
-    // 2. Total Views (7 ngày gần nhất)
-    const totalViews = Number(p.views_7d !== undefined && p.views_7d !== null ? p.views_7d : (p.total_views || 0)) || 0;
+    // 2. Total Views (30 ngày gần nhất)
+    const totalViews = Number(p.views_30d !== undefined && p.views_30d !== null ? p.views_30d : (p.total_views || 0)) || 0;
     const viewsEl = document.getElementById('detailTotalViewsVal');
     if (viewsEl) viewsEl.textContent = totalViews.toLocaleString('vi-VN');
     const viewsSubEl = document.getElementById('detailViewsSubtitle');
     if (viewsSubEl) {
-        viewsSubEl.textContent = `${totalViews.toLocaleString('vi-VN')} views (tổng 7 ngày gần nhất)`;
+        viewsSubEl.textContent = `${totalViews.toLocaleString('vi-VN')} views (tổng 30 ngày gần nhất)`;
     }
 
     // 3. Chuẩn 10k Beta

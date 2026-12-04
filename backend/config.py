@@ -61,18 +61,6 @@ try:
 except Exception:
     pass
 
-def _find_wireproxy() -> Path:
-    candidates = [
-        BASE_DIR / "tools" / "wireproxy" / "wireproxy.exe",
-        BUNDLE_DIR / "tools" / "wireproxy" / "wireproxy.exe",
-        DATA_DIR / "tools" / "wireproxy" / "wireproxy.exe",
-    ]
-    for c in candidates:
-        if c.exists():
-            return c
-    return BASE_DIR / "tools" / "wireproxy" / "wireproxy.exe"
-
-WIREPROXY_EXE = _find_wireproxy()
 LOG_FILE_PATH = LOGS_DIR / "app.log"
 DB_PATH = DATA_DIR / "clipflow.db"
 

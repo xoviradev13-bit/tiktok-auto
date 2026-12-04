@@ -351,7 +351,7 @@
                     <i class="fa-solid fa-filter" style="top: 50%; transform: translateY(-50%);"></i>
                     <input type="text" id="videoLibSearchInput"
                         style="width: 100% !important; height: 38px; font-size: 13px; border-radius: 8px; padding-left: 34px;"
-                        placeholder="Lọc nhanh tiêu đề, ID, nguồn..." oninput="filterVideoLibrary()">
+                        placeholder="Lọc nhanh tiêu đề, ID, nguồn..." oninput="debouncedCall('searchVideoLib', filterVideoLibrary, 120)">
                 </div>
 
                 <select id="videoLibStatusFilter" class="input-field"
@@ -1023,7 +1023,7 @@
                                     <i class="fa-solid fa-filter"></i>
                                     <input type="text" id="searchSavedKeyword"
                                         placeholder="Lọc nhanh tên kênh, ID, handle..."
-                                        oninput="renderSavedChannelsTable()">
+                                        oninput="debouncedCall('searchSavedChannels', renderSavedChannelsTable, 120)">
                                 </div>
                                 <span class="badge badge-info" id="badgeSavedCount">0 Kênh</span>
                             </div>
@@ -1412,7 +1412,7 @@
                 <div class="table-search-box" style="min-width: 280px;">
                     <i class="fa-solid fa-magnifying-glass"></i>
                     <input type="text" id="searchCampaignKeyword" placeholder="Tìm tên chiến dịch, kênh nguồn, nick..."
-                        oninput="filterAndRenderCampaigns()">
+                        oninput="debouncedCall('searchCampaigns', filterAndRenderCampaigns, 120)">
                 </div>
                 <div class="sort-control">
                     <label for="filterCampaignStatus"><i class="fa-solid fa-filter text-cyan"></i> Trạng thái:</label>
@@ -2299,7 +2299,7 @@
                             <option value="followers_count">Số Follower</option>
                             <option value="name">Tên Profile</option>
                             <option value="group_name">Nhóm Profile (Group)</option>
-                            <option value="total_views">Tổng Lượt Xem</option>
+                            <option value="total_views">Tổng Lượt Xem (30 Ngày)</option>
                             <option value="campaign_name">Chiến Dịch (Campaign)</option>
                             <option value="tiktok_username">Account Username</option>
                             <option value="eligible_10k">Đạt Chỉ Tiêu / Beta</option>
@@ -2415,7 +2415,7 @@
                     <div class="table-search-box">
                         <i class="fa-solid fa-filter"></i>
                         <input type="text" id="searchGpmKeyword" placeholder="Lọc nhanh tên profile, username, proxy..."
-                            oninput="renderGpmProfilesTable()">
+                            oninput="debouncedCall('searchGpm', renderGpmProfilesTable, 120)">
                     </div>
                     <span class="badge badge-info" id="badgeGpmCount">0 Profile</span>
                 </div>
@@ -2489,9 +2489,9 @@
                             Followers <i class="fa-solid fa-sort sort-icon"></i>
                         </th>
                         <th class="sortable" id="th-gpm-total_views" onclick="handleGpmHeaderSort('total_views')"
-                            title="Tổng lượt xem (Views) trong 7 ngày gần nhất — Bấm để sắp xếp"
-                            style="min-width: 105px;">
-                            Tổng Views <i class="fa-solid fa-sort sort-icon"></i>
+                            title="Tổng lượt xem (Views) trong 30 ngày gần nhất (từ hôm nay lùi về 30 ngày trước) — Bấm để sắp xếp"
+                            style="min-width: 120px;">
+                            Tổng Views (30d) <i class="fa-solid fa-sort sort-icon"></i>
                         </th>
                         <th class="sortable" id="th-gpm-campaign" onclick="handleGpmHeaderSort('campaign_name')"
                             title="Bấm để sắp xếp theo Chiến Dịch" style="min-width: 135px;">
@@ -2521,10 +2521,13 @@
                 <tbody id="gpmTableBody">
                     <tr>
                         <td colspan="14" class="text-center py-5 text-muted" style="vertical-align: middle;">
-                            <div style="display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 35px 0;">
+                            <div
+                                style="display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 35px 0;">
                                 <i class="fa-solid fa-spinner fa-spin text-cyan" style="font-size: 28px;"></i>
-                                <span style="font-size: 14px; font-weight: 600; color: #fff;">Đang nạp danh sách tài khoản GPMLogin...</span>
-                                <span style="font-size: 12px; color: var(--text-muted);">Đang kết nối cơ sở dữ liệu và tải số liệu tài khoản...</span>
+                                <span style="font-size: 14px; font-weight: 600; color: #fff;">Đang nạp danh sách tài
+                                    khoản GPMLogin...</span>
+                                <span style="font-size: 12px; color: var(--text-muted);">Đang kết nối cơ sở dữ liệu và
+                                    tải số liệu tài khoản...</span>
                             </div>
                         </td>
                     </tr>
@@ -3284,6 +3287,21 @@
                             động dò qua cổng 9495, 19995...</small>
                     </div>
                 </div>
+                <div>
+                    <div class="rounded border"
+                        style="padding:16px 16px 12px 16px; border-radius:10px; background:rgba(255,255,255,0.02); border-color:var(--border-color);">
+                        <div class="d-flex align-items-center gap-2"
+                            style="margin-bottom: 12px; display:flex; gap:8px;">
+                            <i class="fa-solid fa-shield-halved text-primary"></i>
+                            <span style="font-weight:700; font-size:12px; color:var(--text-primary);">OMOCaptcha API Key:</span>
+                        </div>
+                        <input type="password" id="settingOmoCaptchaKey" class="input-field font-monospace text-xs"
+                            placeholder="Client key từ omocaptcha.com" autocomplete="off">
+                        <small class="text-muted d-block mt-1"
+                            style="font-size: 11px; display:block; margin-top:4px; color:var(--text-muted);">Tự
+                            động giải captcha kéo, xoay và chọn vật khi TikTok hiện xác minh lúc đăng, làm ấm hoặc đồng bộ. Xác minh điện thoại và email không được tự giải.</small>
+                    </div>
+                </div>
             </div>
         </div>
 
@@ -3630,15 +3648,19 @@
                         <label style="font-weight:700; margin:0; font-size:13px; color:#fff;">
                             <i class="fa-solid fa-folder-tree text-cyan"></i> Thư Mục Video Mặc Định Toàn Cục
                         </label>
-                        <span class="badge badge-cyan" style="font-size:10.5px; font-weight:700;">AppData / Roaming</span>
+                        <span class="badge badge-cyan" style="font-size:10.5px; font-weight:700;">AppData /
+                            Roaming</span>
                     </div>
-                    <small class="form-hint" style="margin-top:0; margin-bottom:12px; color:var(--text-muted); line-height:1.4;">
-                        Đường dẫn mặc định cho việc tải video và render 9:16. Mọi chiến dịch tạo mới hoặc không chọn thư mục riêng sẽ tự động trỏ về đường dẫn này.
+                    <small class="form-hint"
+                        style="margin-top:0; margin-bottom:12px; color:var(--text-muted); line-height:1.4;">
+                        Đường dẫn mặc định cho việc tải video và render 9:16. Mọi chiến dịch tạo mới hoặc không chọn thư
+                        mục riêng sẽ tự động trỏ về đường dẫn này.
                     </small>
 
                     <!-- Thư mục Tải về (Download Dir) -->
                     <div style="margin-bottom: 12px;">
-                        <label style="font-size:12px; font-weight:600; color:var(--text-primary); margin-bottom:5px; display:block;">
+                        <label
+                            style="font-size:12px; font-weight:600; color:var(--text-primary); margin-bottom:5px; display:block;">
                             <i class="fa-solid fa-cloud-arrow-down text-blue"></i> Thư Mục Tải Về Mặc Định (Download):
                         </label>
                         <div style="display:flex; gap:8px; align-items:center;">
@@ -3659,8 +3681,10 @@
 
                     <!-- Thư mục Render (Render Dir) -->
                     <div>
-                        <label style="font-size:12px; font-weight:600; color:var(--text-primary); margin-bottom:5px; display:block;">
-                            <i class="fa-solid fa-wand-magic-sparkles text-purple"></i> Thư Mục Render 9:16 Mặc Định (Rendered):
+                        <label
+                            style="font-size:12px; font-weight:600; color:var(--text-primary); margin-bottom:5px; display:block;">
+                            <i class="fa-solid fa-wand-magic-sparkles text-purple"></i> Thư Mục Render 9:16 Mặc Định
+                            (Rendered):
                         </label>
                         <div style="display:flex; gap:8px; align-items:center;">
                             <input type="text" id="modalDefaultRenderDir" class="input-field"
@@ -3674,7 +3698,8 @@
                             </button>
                         </div>
                         <small class="form-hint" style="font-size:11px; margin-top:3px;">
-                            Lưu video dọc 9:16 sau khi biên tập xong để chờ đăng. Mặc định: <code>%APPDATA%/ClipFlow/rendered</code>
+                            Lưu video dọc 9:16 sau khi biên tập xong để chờ đăng. Mặc định:
+                            <code>%APPDATA%/ClipFlow/rendered</code>
                         </small>
                     </div>
 
@@ -3760,12 +3785,12 @@
                                 Số Luồng Quét RSS Kênh Song Song:
                             </label>
                             <small class="form-hint" style="font-size:11px; margin:2px 0 0 0;">
-                                Mặc định: 15 luồng. Tùy chỉnh từ 1 đến 50 luồng.
+                                Mặc định: 3 luồng (an toàn tránh bot detection YouTube). Tùy chỉnh từ 1 đến 50 luồng.
                             </small>
                         </div>
                         <div style="display:flex; gap:8px; align-items:center; flex-shrink:0;">
                             <input type="number" id="modalRssConcurrentWorkers" class="input-field" min="1" max="50"
-                                value="15"
+                                value="3"
                                 style="width:85px; font-weight:700; color:var(--accent-cyan); text-align:center;">
                             <span style="font-size:12px; color:var(--text-muted); font-weight:600;">luồng</span>
                         </div>
@@ -3970,8 +3995,8 @@
     <div class="modal-content glass-panel">
         <div class="modal-header">
             <h3><i class="fa-solid fa-cloud-arrow-up"></i> Đăng Video Lên Tài Khoản</h3>
-            <button type="button" class="close-btn has-tooltip" onclick="closeUploadModal()"
-                data-tooltip="Đóng cửa sổ"><i class="fa-solid fa-xmark"></i></button>
+            <button type="button" class="close-btn has-tooltip" onclick="closeUploadModal(false)"
+                data-tooltip="Thu nhỏ (giữ tiến trình đăng)"><i class="fa-solid fa-xmark"></i></button>
         </div>
         <div class="modal-body">
             <div class="form-group">
@@ -3993,7 +4018,7 @@
             </div>
         </div>
         <div class="modal-footer">
-            <button class="btn btn-secondary" onclick="closeUploadModal()">Hủy</button>
+            <button class="btn btn-secondary" onclick="closeUploadModal(true)">Hủy</button>
             <button class="btn btn-primary" id="btnConfirmUpload" onclick="executeUploadVideo()">
                 <i class="fa-solid fa-paper-plane"></i> Bắt Đầu Đăng Bài
             </button>
@@ -5440,22 +5465,33 @@
                             Chiến dịch nuôi nick độc lập: <strong>KHÔNG tải video YouTube, KHÔNG edit/render, KHÔNG đăng bài</strong>. Hệ thống chỉ tự động mở GPM Profile để lướt TikTok theo lịch.
                         </small>
                         <div id="campaignWarmupOnlyOptions" class="campaign-warmup-only-options" style="display:none; margin-top:12px; margin-left:25px; padding-top:10px; border-top:1px dashed rgba(234,179,8,0.25);">
-                            <div style="display:flex; align-items:center; gap:10px; margin-bottom:8px; flex-wrap:wrap;">
-                                <span style="font-size:11.5px; font-weight:600;"><i class="fa-solid fa-clock text-warning"></i> Thời lượng lướt mỗi phiên:</span>
-                                <select id="campaignWarmupDurationSelect" class="custom-select" style="font-size:11.5px; padding:3px 8px; width:auto; border-radius:6px;">
-                                    <option value="5">5 phút / phiên</option>
-                                    <option value="10" selected>10 phút / phiên (Khuyên dùng)</option>
-                                    <option value="15">15 phút / phiên</option>
-                                    <option value="20">20 phút / phiên</option>
-                                    <option value="30">30 phút / phiên</option>
-                                </select>
-                            </div>
                             <div class="campaign-warmup-only-info">
                                 <span class="campaign-warmup-only-text">
-                                    <i class="fa-solid fa-circle-info"></i> <strong>Cơ chế:</strong> Đến các khung giờ cài đặt ở trên, hệ thống sẽ mở các profile được chọn để lướt feed TikTok For You, xem clip ngẫu nhiên & thả tim nhằm tạo Trust Score & Cookie mà không đăng video nào.
+                                    <i class="fa-solid fa-circle-info"></i> <strong>Cơ chế:</strong> Đến các khung giờ cài đặt ở trên, hệ thống sẽ mở các profile được chọn để lướt feed TikTok For You và xem clip tự nhiên nhằm tạo Trust Score & Cookie mà không đăng video nào.
                                 </span>
                             </div>
                         </div>
+                    </div>
+
+                    <!-- Shared Warm-up Duration (Always visible; applies to both Warm-up + Đăng & Warm-up Only) -->
+                    <div id="campaignWarmupDurationWrap" class="form-group full-width mt-3"
+                        style="background:rgba(56,189,248,0.08); padding:12px 14px; border-radius:var(--radius-md); border:1px solid rgba(56,189,248,0.28);">
+                        <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap;">
+                            <span style="font-size:12px; font-weight:600; color:var(--text-primary);"><i class="fa-solid fa-clock" style="color:#0ea5e9;"></i> Thời lượng lướt mỗi phiên (Warm-up):</span>
+                            <select id="campaignWarmupDurationSelect" class="custom-select" style="font-size:12px; padding:5px 28px 5px 10px; width:auto; border-radius:6px;">
+                                <option value="2">2 phút / phiên</option>
+                                <option value="3">3 phút / phiên</option>
+                                <option value="5">5 phút / phiên</option>
+                                <option value="6">6 phút / phiên</option>
+                                <option value="10" selected>10 phút / phiên</option>
+                                <option value="15">15 phút / phiên</option>
+                                <option value="20">20 phút / phiên</option>
+                                <option value="30">30 phút / phiên</option>
+                            </select>
+                        </div>
+                        <small class="form-hint" style="color:var(--text-muted); font-size:11px; margin-top:4px; display:block;">
+                            Áp dụng chung cho cả <strong>Chế độ Warm-up nick mới</strong> (lướt trước khi đăng) và <strong>Chế độ Chỉ Lướt Nuôi Nick</strong>.
+                        </small>
                     </div>
                 </div>
                 <!-- ================= TAB 6: ENGAGEMENT BOT ================= -->
@@ -6223,22 +6259,33 @@
                             Chiến dịch nuôi nick độc lập: <strong>KHÔNG tải video YouTube, KHÔNG edit/render, KHÔNG đăng bài</strong>. Hệ thống chỉ tự động mở GPM Profile để lướt TikTok theo lịch.
                         </small>
                         <div id="editCampaignWarmupOnlyOptions" class="campaign-warmup-only-options" style="display:none; margin-top:12px; margin-left:25px; padding-top:10px; border-top:1px dashed rgba(234,179,8,0.25);">
-                            <div style="display:flex; align-items:center; gap:10px; margin-bottom:8px; flex-wrap:wrap;">
-                                <span style="font-size:11.5px; font-weight:600;"><i class="fa-solid fa-clock text-warning"></i> Thời lượng lướt mỗi phiên:</span>
-                                <select id="editCampaignWarmupDurationSelect" class="custom-select" style="font-size:11.5px; padding:3px 8px; width:auto; border-radius:6px;">
-                                    <option value="5">5 phút / phiên</option>
-                                    <option value="10" selected>10 phút / phiên (Khuyên dùng)</option>
-                                    <option value="15">15 phút / phiên</option>
-                                    <option value="20">20 phút / phiên</option>
-                                    <option value="30">30 phút / phiên</option>
-                                </select>
-                            </div>
                             <div class="campaign-warmup-only-info">
                                 <span class="campaign-warmup-only-text">
-                                    <i class="fa-solid fa-circle-info"></i> <strong>Cơ chế:</strong> Đến các khung giờ cài đặt ở trên, hệ thống sẽ mở các profile được chọn để lướt feed TikTok For You, xem clip ngẫu nhiên & thả tim nhằm tạo Trust Score & Cookie mà không đăng video nào.
+                                    <i class="fa-solid fa-circle-info"></i> <strong>Cơ chế:</strong> Đến các khung giờ cài đặt ở trên, hệ thống sẽ mở các profile được chọn để lướt feed TikTok For You và xem clip tự nhiên nhằm tạo Trust Score & Cookie mà không đăng video nào.
                                 </span>
                             </div>
                         </div>
+                    </div>
+
+                    <!-- Shared Warm-up Duration (Always visible; applies to both Warm-up + Đăng & Warm-up Only) -->
+                    <div id="editCampaignWarmupDurationWrap" class="form-group full-width mt-3"
+                        style="background:rgba(56,189,248,0.08); padding:12px 14px; border-radius:var(--radius-md); border:1px solid rgba(56,189,248,0.28);">
+                        <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap;">
+                            <span style="font-size:12px; font-weight:600; color:var(--text-primary);"><i class="fa-solid fa-clock" style="color:#0ea5e9;"></i> Thời lượng lướt mỗi phiên (Warm-up):</span>
+                            <select id="editCampaignWarmupDurationSelect" class="custom-select" style="font-size:12px; padding:5px 28px 5px 10px; width:auto; border-radius:6px;">
+                                <option value="2">2 phút / phiên</option>
+                                <option value="3">3 phút / phiên</option>
+                                <option value="5">5 phút / phiên</option>
+                                <option value="6">6 phút / phiên</option>
+                                <option value="10" selected>10 phút / phiên</option>
+                                <option value="15">15 phút / phiên</option>
+                                <option value="20">20 phút / phiên</option>
+                                <option value="30">30 phút / phiên</option>
+                            </select>
+                        </div>
+                        <small class="form-hint" style="color:var(--text-muted); font-size:11px; margin-top:4px; display:block;">
+                            Áp dụng chung cho cả <strong>Chế độ Warm-up nick mới</strong> (lướt trước khi đăng) và <strong>Chế độ Chỉ Lướt Nuôi Nick</strong>.
+                        </small>
                     </div>
                 </div>
                 <!-- ================= TAB 6: ENGAGEMENT BOT ================= -->
@@ -6897,7 +6944,7 @@
                         style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
                         <span
                             style="font-size: 12px; font-weight: 600; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.5px;">Tổng
-                            Lượt Xem</span>
+                            Views (30 Ngày)</span>
                         <div
                             style="width: 28px; height: 28px; border-radius: 8px; background: rgba(14, 165, 233, 0.15); display: flex; align-items: center; justify-content: center; color: #38bdf8; font-size: 13px;">
                             <i class="fa-solid fa-eye"></i>
@@ -6905,8 +6952,8 @@
                     </div>
                     <div id="detailTotalViewsVal" style="font-size: 22px; font-weight: 800; color: #38bdf8;">0</div>
                     <div style="font-size: 11px; color: var(--text-muted); margin-top: 8px;">
-                        <i class="fa-solid fa-chart-simple"></i> <span id="detailViewsSubtitle">Lượt xem 7 ngày /
-                            video</span>
+                        <i class="fa-solid fa-chart-simple"></i> <span id="detailViewsSubtitle">Lượt xem 30 ngày gần
+                            nhất</span>
                     </div>
                 </div>
 
@@ -7022,14 +7069,18 @@
                             </div>
                         </div>
                         <div style="display: flex; justify-content: space-between; align-items: center;">
-                            <span style="color: var(--text-muted); display: inline-flex; align-items: center; gap: 5px;">
-                                <i class="fa-solid fa-cloud-arrow-up" style="color: #38bdf8; font-size: 11px;"></i> Đã đăng qua App:
+                            <span
+                                style="color: var(--text-muted); display: inline-flex; align-items: center; gap: 5px;">
+                                <i class="fa-solid fa-cloud-arrow-up" style="color: #38bdf8; font-size: 11px;"></i> Đã
+                                đăng qua App:
                             </span>
                             <span id="detailAppUploadedPosts" style="font-weight: 700; color: #38bdf8;">0 video</span>
                         </div>
                         <div style="display: flex; justify-content: space-between; align-items: center;">
-                            <span style="color: var(--text-muted); display: inline-flex; align-items: center; gap: 5px;">
-                                <i class="fa-brands fa-tiktok" style="color: #f43f5e; font-size: 11px;"></i> Tổng video TikTok:
+                            <span
+                                style="color: var(--text-muted); display: inline-flex; align-items: center; gap: 5px;">
+                                <i class="fa-brands fa-tiktok" style="color: #f43f5e; font-size: 11px;"></i> Tổng video
+                                TikTok:
                             </span>
                             <span id="detailTiktokTotalPosts" style="font-weight: 700; color: #fff;">0 video</span>
                         </div>
@@ -7486,13 +7537,13 @@
 
     <!-- Core Scripts & Modules -->
     <script src="/static/js/i18n.js?v=20261108_06"></script>
-    <script src="/static/js/app.js?v=20261109_01"></script>
+    <script src="/static/js/app.js?v=20261202_03"></script>
     <script src="/static/js/modules/gpm_farm.js?v=20261201_04"></script>
     <script src="/static/js/modules/saved_channels.js?v=20261109_01"></script>
     <script src="/static/js/modules/channel_groups.js?v=20261123_01"></script>
     <script src="/static/js/modules/campaigns.js?v=20261202_01"></script>
     <script src="/static/js/modules/video_studio.js?v=20261109_01"></script>
-    <script src="/static/js/modules/settings_dashboard.js?v=20261202_01"></script>
+    <script src="/static/js/modules/settings_dashboard.js?v=20261202_02"></script>
     <script src="/static/js/modules/system_logs.js?v=20261109_01"></script>
     <script src="/static/js/video_manager.js?v=20261109_02"></script>
     <script>

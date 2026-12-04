@@ -386,6 +386,17 @@ function escapeHtml(str) {
         .replace(/'/g, '&#39;');
 }
 
+// Lightweight debounce helpers for search/filter inputs on large tables & grids
+const _debounceTimers = Object.create(null);
+function debouncedCall(key, fn, wait = 120) {
+    if (_debounceTimers[key]) clearTimeout(_debounceTimers[key]);
+    _debounceTimers[key] = setTimeout(() => {
+        delete _debounceTimers[key];
+        if (typeof fn === 'function') fn();
+    }, wait);
+}
+window.debouncedCall = debouncedCall;
+
 function isAbsolutePath(p) {
     if (!p || typeof p !== 'string') return false;
     const clean = p.trim();
@@ -1044,35 +1055,39 @@ function switchTab(tabId) {
     window.updateActiveTabHeaders = updateActiveTabHeaders;
     updateActiveTabHeaders();
 
-    if (tabId === 'tab-auto-pipeline') {
-        loadCampaigns();
-        loadPipelineStatus();
-    } else if (tabId === 'tab-video-studio') {
-        loadStudioVideos();
-        ensureAudioCategoriesLoaded();
-    } else if (tabId === 'tab-sources') {
-        loadSavedChannels();
-    } else if (tabId === 'tab-audio-studio') {
-        loadAudioCategories();
-    } else if (tabId === 'tab-gpm-farm' || tabId === 'tab-tracker') {
-        loadGpmProfiles();
-        checkScanProgress();
-    } else if (tabId === 'tab-pipeline-queue') {
-        loadPipelineStatus();
-    } else if (tabId === 'tab-ai-usage') {
-        loadAiUsageStats();
-    } else if (tabId === 'tab-settings') {
-        loadApiKeySettings();
-        loadSchedulerSettings();
-    } else if (tabId === 'tab-logs') {
-        loadFileLogs();
-    } else if (tabId === 'tab-video-manager') {
-        if (typeof loadRssScanMode === 'function') loadRssScanMode();
-        if (typeof loadVideoLibraryTable === 'function') loadVideoLibraryTable();
-        if (typeof loadDirectDownloadSettings === 'function') loadDirectDownloadSettings();
-    } else if (tabId === 'tab-elevenlabs') {
-        if (typeof loadElevenLabsStudio === 'function') loadElevenLabsStudio();
-    }
+    // Defer heavy tab data fetches by one animation frame so the UI paints the active nav & tab immediately
+    requestAnimationFrame(() => {
+        if (currentTab !== tabId) return;
+        if (tabId === 'tab-auto-pipeline') {
+            loadCampaigns();
+            loadPipelineStatus();
+        } else if (tabId === 'tab-video-studio') {
+            loadStudioVideos();
+            ensureAudioCategoriesLoaded();
+        } else if (tabId === 'tab-sources') {
+            loadSavedChannels();
+        } else if (tabId === 'tab-audio-studio') {
+            loadAudioCategories();
+        } else if (tabId === 'tab-gpm-farm' || tabId === 'tab-tracker') {
+            loadGpmProfiles();
+            checkScanProgress();
+        } else if (tabId === 'tab-pipeline-queue') {
+            loadPipelineStatus();
+        } else if (tabId === 'tab-ai-usage') {
+            loadAiUsageStats();
+        } else if (tabId === 'tab-settings') {
+            loadApiKeySettings();
+            loadSchedulerSettings();
+        } else if (tabId === 'tab-logs') {
+            loadFileLogs();
+        } else if (tabId === 'tab-video-manager') {
+            if (typeof loadRssScanMode === 'function') loadRssScanMode();
+            if (typeof loadVideoLibraryTable === 'function') loadVideoLibraryTable();
+            if (typeof loadDirectDownloadSettings === 'function') loadDirectDownloadSettings();
+        } else if (tabId === 'tab-elevenlabs') {
+            if (typeof loadElevenLabsStudio === 'function') loadElevenLabsStudio();
+        }
+    });
 
     // Auto-translate newly revealed tab pane if not in base Vietnamese
     if (window.i18n && typeof window.i18n.translateDOM === 'function' && window.i18n.currentLang !== 'vi') {
@@ -1134,8 +1149,12 @@ function startTopbarClock() {
 }
 
 // 1. Dashboard Stats (skips polling when window/tab is in background)
+let _dashboardStatsInFlight = false;
 async function loadDashboardStats(btn = null) {
     if (document.hidden && !btn) return;
+    // A background poll must not swallow a manual Làm mới, and must not stack.
+    if (_dashboardStatsInFlight && !btn) return;
+    _dashboardStatsInFlight = true;
     const isManual = Boolean(btn && btn instanceof HTMLElement);
     const origHtml = isManual ? btn.innerHTML : '';
     if (isManual) {
@@ -1217,20 +1236,21 @@ async function loadDashboardStats(btn = null) {
                 btnIssues.style.display = 'none';
             }
         }
+        if (isManual && typeof showToast === 'function') {
+            showToast('✅ Đã làm mới số liệu và nhật ký hệ thống!');
+        }
     } catch (err) {
         console.error('Error fetching stats:', err);
         if (isManual && typeof showToast === 'function') {
             showToast('❌ Không thể làm mới số liệu: ' + (err.message || err), 'error');
         }
     } finally {
+        _dashboardStatsInFlight = false;
         if (isManual) {
             btn.disabled = false;
             btn.style.pointerEvents = '';
             btn.style.opacity = '';
             btn.innerHTML = origHtml;
-            if (typeof showToast === 'function') {
-                showToast('✅ Đã làm mới số liệu và nhật ký hệ thống!');
-            }
         }
     }
 }
@@ -3380,7 +3400,8 @@ async function loadVideos() {
             return;
         }
 
-        tbody.innerHTML = videos.map(v => `
+        const visible = videos.length > 300 ? videos.slice(0, 300) : videos;
+        tbody.innerHTML = visible.map(v => `
             <tr>
                 <td><code>#${v.id}</code></td>
                 <td>

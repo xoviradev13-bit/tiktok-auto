@@ -35,14 +35,17 @@
         </div>
 
         <!-- Search & Filter Toolbar for Video Library -->
-        <div style="padding: 14px 16px; background: rgba(255, 255, 255, 0.02); border: 1px solid var(--border-color); border-radius: 10px; margin-bottom: 16px;">
+        <div
+            style="padding: 14px 16px; background: rgba(255, 255, 255, 0.02); border: 1px solid var(--border-color); border-radius: 10px; margin-bottom: 16px;">
             <!-- First Row: Search & Filter Controls -->
             <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 12px; width: 100%;">
-                <div class="table-search-box" style="flex: 0 1 300px; max-width: 320px; min-width: 220px; height: 38px;">
+                <div class="table-search-box"
+                    style="flex: 0 1 300px; max-width: 320px; min-width: 220px; height: 38px;">
                     <i class="fa-solid fa-filter" style="top: 50%; transform: translateY(-50%);"></i>
                     <input type="text" id="videoLibSearchInput"
                         style="width: 100% !important; height: 38px; font-size: 13px; border-radius: 8px; padding-left: 34px;"
-                        placeholder="Lọc nhanh tiêu đề, ID, nguồn..." oninput="filterVideoLibrary()">
+                        placeholder="Lọc nhanh tiêu đề, ID, nguồn..."
+                        oninput="debouncedCall('searchVideoLib', filterVideoLibrary, 120)">
                 </div>
 
                 <select id="videoLibStatusFilter" class="input-field"
@@ -62,7 +65,8 @@
             </div>
 
             <!-- Second Row: Video Counter & Status Summary -->
-            <div style="display: flex; justify-content: space-between; align-items: center; width: 100%; padding-top: 10px; margin-top: 10px; border-top: 1px solid rgba(255, 255, 255, 0.06);">
+            <div
+                style="display: flex; justify-content: space-between; align-items: center; width: 100%; padding-top: 10px; margin-top: 10px; border-top: 1px solid rgba(255, 255, 255, 0.06);">
                 <div style="display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-muted);">
                     <i class="fa-solid fa-list-check" style="color: #38bdf8;"></i>
                     <span>Kho video sẵn sàng để biên tập 9:16 và đăng lên TikTok</span>
@@ -91,8 +95,7 @@
                 </thead>
                 <tbody id="videoLibraryTableBody">
                     <tr>
-                        <td colspan="9"
-                            style="text-align: center; padding: 30px; color: var(--text-muted);">
+                        <td colspan="9" style="text-align: center; padding: 30px; color: var(--text-muted);">
                             <i class="fa-solid fa-spinner fa-spin" style="margin-right: 6px;"></i> Đang tải
                             danh sách video...
                         </td>
@@ -102,10 +105,13 @@
         </div>
 
         <!-- Video Library Pagination -->
-        <div id="videoLibPagination" style="display: flex; justify-content: space-between; align-items: center; padding: 12px 16px; border-top: 1px solid var(--border-color); background: rgba(255, 255, 255, 0.02); border-radius: 0 0 10px 10px; margin-top: -1px; flex-wrap: wrap; gap: 10px;">
+        <div id="videoLibPagination"
+            style="display: flex; justify-content: space-between; align-items: center; padding: 12px 16px; border-top: 1px solid var(--border-color); background: rgba(255, 255, 255, 0.02); border-radius: 0 0 10px 10px; margin-top: -1px; flex-wrap: wrap; gap: 10px;">
             <div style="display: flex; align-items: center; gap: 10px; font-size: 12.5px; color: var(--text-muted);">
                 <span>Hiển thị</span>
-                <select id="videoLibPageSizeSelect" class="input-field" style="height: 30px; font-size: 12px; padding: 0 8px; border-radius: 6px; width: 95px;" onchange="changeVideoLibPageSize(this.value)">
+                <select id="videoLibPageSizeSelect" class="input-field"
+                    style="height: 30px; font-size: 12px; padding: 0 8px; border-radius: 6px; width: 95px;"
+                    onchange="changeVideoLibPageSize(this.value)">
                     <option value="10">10 / trang</option>
                     <option value="20" selected>20 / trang</option>
                     <option value="50">50 / trang</option>

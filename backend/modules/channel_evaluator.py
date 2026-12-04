@@ -185,43 +185,45 @@ def upsert_profile_videos(gpm_profile_id: int, videos: List[Dict[str, Any]]) -> 
         return 0
 
     conn = get_connection()
-    cursor = conn.cursor()
-    now_vn = datetime.now(VN_TZ).strftime("%Y-%m-%d %H:%M:%S")
-    count = 0
+    try:
+        cursor = conn.cursor()
+        now_vn = datetime.now(VN_TZ).strftime("%Y-%m-%d %H:%M:%S")
+        count = 0
 
-    for v in videos:
-        v_id = str(v.get("id") or v.get("video_id") or v.get("video_id_str") or v.get("item_id") or "").strip()
-        if not v_id:
-            continue
-        title = v.get("title") or v.get("desc") or "No title"
-        views = int(v.get("views") or v.get("play_count") or v.get("playCount") or 0)
-        likes = int(v.get("likes") or v.get("like_count") or v.get("digg_count") or v.get("diggCount") or 0)
-        status = v.get("status") or v.get("video_status") or "published"
-        
-        raw_posted = v.get("posted_at") or v.get("post_time") or v.get("create_time") or v.get("createTime") or v.get("publish_date_unix_time")
-        if raw_posted:
-            try:
-                posted_at = _dt(raw_posted).strftime("%Y-%m-%d %H:%M:%S")
-            except Exception:
+        for v in videos:
+            v_id = str(v.get("id") or v.get("video_id") or v.get("video_id_str") or v.get("item_id") or "").strip()
+            if not v_id:
+                continue
+            title = v.get("title") or v.get("desc") or "No title"
+            views = int(v.get("views") or v.get("play_count") or v.get("playCount") or 0)
+            likes = int(v.get("likes") or v.get("like_count") or v.get("digg_count") or v.get("diggCount") or 0)
+            status = v.get("status") or v.get("video_status") or "published"
+            
+            raw_posted = v.get("posted_at") or v.get("post_time") or v.get("create_time") or v.get("createTime") or v.get("publish_date_unix_time")
+            if raw_posted:
+                try:
+                    posted_at = _dt(raw_posted).strftime("%Y-%m-%d %H:%M:%S")
+                except Exception:
+                    posted_at = now_vn
+            else:
                 posted_at = now_vn
-        else:
-            posted_at = now_vn
 
-        cursor.execute("""
-            INSERT INTO profile_videos (
-                gpm_profile_id, video_id_str, title, views_count, likes_count, video_status, posted_at, scraped_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(gpm_profile_id, video_id_str) DO UPDATE SET
-                views_count = excluded.views_count,
-                likes_count = excluded.likes_count,
-                video_status = excluded.video_status,
-                scraped_at = excluded.scraped_at
-        """, (gpm_profile_id, v_id, title, views, likes, status, posted_at, now_vn))
-        count += 1
+            cursor.execute("""
+                INSERT INTO profile_videos (
+                    gpm_profile_id, video_id_str, title, views_count, likes_count, video_status, posted_at, scraped_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(gpm_profile_id, video_id_str) DO UPDATE SET
+                    views_count = excluded.views_count,
+                    likes_count = excluded.likes_count,
+                    video_status = excluded.video_status,
+                    scraped_at = excluded.scraped_at
+            """, (gpm_profile_id, v_id, title, views, likes, status, posted_at, now_vn))
+            count += 1
 
-    conn.commit()
-    conn.close()
-    return count
+        conn.commit()
+        return count
+    finally:
+        conn.close()
 
 
 def recalculate_profile_flop(gpm_profile_id: int, now: Optional[datetime] = None) -> Dict[str, Any]:
@@ -230,6 +232,13 @@ def recalculate_profile_flop(gpm_profile_id: int, now: Optional[datetime] = None
     Ghi thẳng vào database (flop_status, flop_since, is_breakout, flop_recovering, flop_window_views, flop_median_views).
     """
     conn = get_connection()
+    try:
+        return _recalculate_profile_flop_with_conn(conn, gpm_profile_id, now=now)
+    finally:
+        conn.close()
+
+
+def _recalculate_profile_flop_with_conn(conn, gpm_profile_id: int, now: Optional[datetime] = None) -> Dict[str, Any]:
     cursor = conn.cursor()
 
     # 1. Lấy thông tin hiện tại của profile (kèm created_at để loại bỏ clip cũ)
@@ -239,7 +248,6 @@ def recalculate_profile_flop(gpm_profile_id: int, now: Optional[datetime] = None
     """, (gpm_profile_id,))
     prof = cursor.fetchone()
     if not prof:
-        conn.close()
         return {}
 
     curr_flop = (prof["flop_status"] or "").strip().lower()
@@ -330,7 +338,6 @@ def recalculate_profile_flop(gpm_profile_id: int, now: Optional[datetime] = None
         WHERE id = ?
     """, (new_flop, flop_since, is_breakout, recovering, window_views_json, median_views, consecutive_0, gpm_profile_id))
     conn.commit()
-    conn.close()
 
     eval_res["is_stale"] = is_stale
     eval_res["consecutive_0_count"] = consecutive_0
@@ -342,10 +349,12 @@ def recalculate_profile_flop(gpm_profile_id: int, now: Optional[datetime] = None
 def recalculate_all_profiles_flop() -> Dict[str, Any]:
     """Cập nhật Flop Status định kỳ cho toàn bộ profiles."""
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT id FROM gpm_profiles")
-    pids = [r["id"] for r in cursor.fetchall()]
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id FROM gpm_profiles")
+        pids = [r["id"] for r in cursor.fetchall()]
+    finally:
+        conn.close()
 
     results = {}
     for pid in pids:

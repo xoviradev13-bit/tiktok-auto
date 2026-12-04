@@ -5,6 +5,7 @@ import threading
 import atexit
 import time
 import random
+from contextlib import contextmanager
 from datetime import datetime
 from typing import Dict, Any, List, Optional
 from backend.config import DB_PATH
@@ -22,9 +23,9 @@ def _is_sqlite_locked_error(exc: Exception) -> bool:
     return ("locked" in msg) or ("busy" in msg)
 
 
-def _run_with_lock_retry(fn, *, max_attempts: int = 12, base_delay: float = 0.04, max_delay: float = 1.2):
+def _run_with_lock_retry(fn, *, max_attempts: int = 6, base_delay: float = 0.04, max_delay: float = 0.8):
     """Thực thi thao tác SQLite với cơ chế retry + jittered exponential backoff khi DB bận"""
-    last_exc = None
+    last_exc: Optional[sqlite3.OperationalError] = None
     for attempt in range(max_attempts):
         try:
             return fn()
@@ -34,7 +35,9 @@ def _run_with_lock_retry(fn, *, max_attempts: int = 12, base_delay: float = 0.04
             last_exc = exc
             delay = min(max_delay, base_delay * (1.55 ** attempt)) * (0.7 + 0.6 * random.random())
             time.sleep(delay)
-    raise last_exc
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError("SQLite lock retry exited without running (max_attempts must be >= 1)")
 
 
 class _ResilientCursor(sqlite3.Cursor):
@@ -73,6 +76,36 @@ class _ResilientConnection(sqlite3.Connection):
 
     def commit(self):
         return _run_with_lock_retry(lambda: super(_ResilientConnection, self).commit())
+
+    def close(self):
+        try:
+            if self.in_transaction:
+                super(_ResilientConnection, self).rollback()
+        except Exception:
+            pass
+        try:
+            return super(_ResilientConnection, self).close()
+        except Exception:
+            pass
+
+
+@contextmanager
+def db_session(commit: bool = False):
+    """Context manager an toàn cho SQLite: tự động rollback khi lỗi và luôn close() trong finally."""
+    conn = get_connection()
+    try:
+        yield conn
+        if commit and conn.in_transaction:
+            conn.commit()
+    except Exception:
+        try:
+            if conn.in_transaction:
+                conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        conn.close()
 
 def _log_worker_loop():
     while True:
@@ -194,26 +227,64 @@ def get_connection():
     def _open():
         conn = sqlite3.connect(
             DB_PATH,
-            timeout=60.0,
-            isolation_level="IMMEDIATE",
+            timeout=15.0,
+            isolation_level="DEFERRED",
             factory=_ResilientConnection,
         )
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout = 60000")
         try:
-            conn.execute("PRAGMA wal_autocheckpoint = 1000")
-            conn.execute("PRAGMA synchronous = NORMAL")
-            conn.execute("PRAGMA cache_size = -64000")
-            conn.execute("PRAGMA temp_store = MEMORY")
-            conn.execute("PRAGMA mmap_size = 268435456")
+            conn.row_factory = sqlite3.Row
+            # Reads must not take a RESERVED lock. IMMEDIATE made every SELECT
+            # block writers (and every other request) for the whole busy_timeout.
+            # Keep busy_timeout aligned with connect timeout (15s) so concurrent
+            # workers queue cleanly rather than failing at 4s under burst load.
+            conn.execute("PRAGMA busy_timeout = 15000")
+            try:
+                conn.execute("PRAGMA wal_autocheckpoint = 1000")
+                conn.execute("PRAGMA synchronous = NORMAL")
+                # Per-connection cache. Dozens of short-lived connections used to
+                # reserve 64MB each and push the process into paging.
+                conn.execute("PRAGMA cache_size = -4000")
+                conn.execute("PRAGMA temp_store = MEMORY")
+                conn.execute("PRAGMA mmap_size = 0")
+            except Exception:
+                pass
+            return conn
         except Exception:
-            pass
-        return conn
+            try:
+                conn.close()
+            except Exception:
+                pass
+            raise
 
     return _run_with_lock_retry(_open)
 
+
+def checkpoint_wal():
+    """Checkpoint WAL without waiting on readers, so the file cannot grow until the disk stalls."""
+    conn = None
+    try:
+        # Autocommit: a DEFERRED transaction would pin a snapshot and make the checkpoint a no-op.
+        conn = sqlite3.connect(DB_PATH, timeout=5.0, isolation_level=None)
+        conn.execute("PRAGMA busy_timeout = 2000")
+        conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+    except Exception:
+        pass
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
 def init_db():
     conn = get_connection()
+    try:
+        _init_db_schema(conn)
+    finally:
+        conn.close()
+
+
+def _init_db_schema(conn):
     cursor = conn.cursor()
     try:
         cursor.execute("PRAGMA journal_mode = WAL")
@@ -350,12 +421,19 @@ def init_db():
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_dl_hist_vid ON download_history(yt_video_id)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_dl_hist_cid ON download_history(channel_id)")
 
-    # Tự động đồng bộ các video đã có từ bảng videos vào download_history
+    # Tự động đồng bộ các video đã tải thành công từ bảng videos vào download_history (bỏ qua status='error')
     try:
+        cursor.execute('''
+            DELETE FROM download_history
+            WHERE yt_video_id IN (
+                SELECT yt_video_id FROM videos
+                WHERE status = 'error' AND COALESCE(download_path, '') = ''
+            )
+        ''')
         cursor.execute('''
             INSERT OR IGNORE INTO download_history (yt_video_id, channel_id, title, downloaded_at)
             SELECT yt_video_id, channel_id, title, created_at FROM videos 
-            WHERE yt_video_id IS NOT NULL AND yt_video_id != ''
+            WHERE yt_video_id IS NOT NULL AND yt_video_id != '' AND COALESCE(status, '') != 'error'
         ''')
     except Exception:
         pass
@@ -780,7 +858,6 @@ def init_db():
         pass
 
     conn.commit()
-    conn.close()
 
 def log_event(level: str, message: str, details: str = ""):
     # 1. Đưa vào Queue bất đồng bộ (trả về ngay trong 0.001ms, không nghẽn khóa DB)
@@ -842,18 +919,22 @@ def log_campaign_event(campaign_id: Optional[int], level: str, action: str, mess
 
 def get_setting(key: str, default: str = "") -> str:
     """Lấy giá trị cấu hình từ bảng settings an toàn"""
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
         cursor.execute("SELECT value FROM settings WHERE key = ?", (key,))
         row = cursor.fetchone()
-        conn.close()
         return str(row["value"]) if row and row["value"] is not None else default
     except Exception:
         return default
+    finally:
+        if conn is not None:
+            conn.close()
 
 def set_setting(key: str, value: str):
     """Lưu hoặc cập nhật giá trị cấu hình vào bảng settings an toàn"""
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -862,9 +943,11 @@ def set_setting(key: str, value: str):
             (key, str(value) if value is not None else "")
         )
         conn.commit()
-        conn.close()
-    except Exception as e:
+    except Exception:
         pass
+    finally:
+        if conn is not None:
+            conn.close()
 
 def get_follower_thresholds() -> Dict[str, int]:
     """Lấy cấu hình ngưỡng follower/sub để gửi cảnh báo và đánh dấu chuẩn điều kiện cho từng nền tảng"""
@@ -889,6 +972,7 @@ def get_follower_thresholds() -> Dict[str, int]:
 
 def recalculate_profiles_eligibility():
     """Cập nhật lại cờ eligible_10k cho tất cả profiles theo cấu hình ngưỡng hiện tại"""
+    conn = None
     try:
         thresholds = get_follower_thresholds()
         conn = get_connection()
@@ -909,9 +993,11 @@ def recalculate_profiles_eligibility():
             is_eligible = 1 if effective_f >= th else 0
             cursor.execute("UPDATE gpm_profiles SET eligible_10k = ? WHERE id = ?", (is_eligible, p["id"]))
         conn.commit()
-        conn.close()
     except Exception as e:
         log_event("WARNING", f"Lỗi recalculate_profiles_eligibility: {e}")
+    finally:
+        if conn is not None:
+            conn.close()
 
 def record_ai_usage(
     provider: str,
@@ -927,6 +1013,7 @@ def record_ai_usage(
     error_message: str = ""
 ):
     """Ghi nhận một lượt gọi AI Model vào bảng ai_usage_logs"""
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -943,12 +1030,15 @@ def record_ai_usage(
             estimated_cost, duration_ms, status, error_message
         ))
         conn.commit()
-        conn.close()
     except Exception as e:
         print(f"[AI USAGE LOG ERROR] {e}")
+    finally:
+        if conn is not None:
+            conn.close()
 
 def get_ai_usage_stats(limit: int = 100) -> Dict[str, Any]:
     """Lấy thống kê tổng quan và nhật ký sử dụng AI Models"""
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -1005,43 +1095,6 @@ def get_ai_usage_stats(limit: int = 100) -> Dict[str, Any]:
             LIMIT ?
         ''', (limit,))
         recent_logs = [dict(row) for row in cursor.fetchall()]
-
-        conn.close()
-
-        # Quy đổi ước tính USD sang VND (tỉ giá tạm tính 25,400)
-        total_vnd = summary.get("total_cost_usd", 0.0) * 25400
-        today_vnd = today_summary.get("cost_today_usd", 0.0) * 25400
-
-        try:
-            import backend.config as cfg
-            active_provider = getattr(cfg, "AI_PROVIDER", "deepseek")
-            active_model = getattr(cfg, "DEEPSEEK_MODEL", "deepseek-chat")
-            if active_provider == "gemini":
-                active_model = getattr(cfg, "GEMINI_MODEL", "gemini-2.5-flash")
-            elif active_provider == "openai":
-                active_model = getattr(cfg, "OPENAI_MODEL", "gpt-4o-mini")
-        except Exception:
-            active_provider = "deepseek"
-            active_model = "deepseek-chat"
-
-        stats_dict = {
-            **summary,
-            "today_calls": today_summary.get("calls_today", 0),
-            "today_tokens": today_summary.get("tokens_today", 0),
-            "cost_today_usd": today_summary.get("cost_today_usd", 0.0),
-            "total_cost_vnd": round(total_vnd, 0),
-            "cost_today_vnd": round(today_vnd, 0),
-            "active_provider": active_provider,
-            "active_model": active_model
-        }
-
-        return {
-            "stats": stats_dict,
-            "summary": stats_dict,
-            "model_breakdown": by_provider,
-            "by_provider": by_provider,
-            "recent_logs": recent_logs
-        }
     except Exception as e:
         print(f"[AI STATS ERROR] {e}")
         return {
@@ -1051,32 +1104,76 @@ def get_ai_usage_stats(limit: int = 100) -> Dict[str, Any]:
             "by_provider": [],
             "recent_logs": []
         }
+    finally:
+        if conn is not None:
+            conn.close()
+
+    # Quy đổi ước tính USD sang VND (tỉ giá tạm tính 25,400)
+    total_vnd = summary.get("total_cost_usd", 0.0) * 25400
+    today_vnd = today_summary.get("cost_today_usd", 0.0) * 25400
+
+    try:
+        import backend.config as cfg
+        active_provider = getattr(cfg, "AI_PROVIDER", "deepseek")
+        active_model = getattr(cfg, "DEEPSEEK_MODEL", "deepseek-chat")
+        if active_provider == "gemini":
+            active_model = getattr(cfg, "GEMINI_MODEL", "gemini-2.5-flash")
+        elif active_provider == "openai":
+            active_model = getattr(cfg, "OPENAI_MODEL", "gpt-4o-mini")
+    except Exception:
+        active_provider = "deepseek"
+        active_model = "deepseek-chat"
+
+    stats_dict = {
+        **summary,
+        "today_calls": today_summary.get("calls_today", 0),
+        "today_tokens": today_summary.get("tokens_today", 0),
+        "cost_today_usd": today_summary.get("cost_today_usd", 0.0),
+        "total_cost_vnd": round(total_vnd, 0),
+        "cost_today_vnd": round(today_vnd, 0),
+        "active_provider": active_provider,
+        "active_model": active_model
+    }
+
+    return {
+        "stats": stats_dict,
+        "summary": stats_dict,
+        "model_breakdown": by_provider,
+        "by_provider": by_provider,
+        "recent_logs": recent_logs
+    }
 
 def clear_ai_usage_logs() -> bool:
     """Xóa sạch nhật ký sử dụng AI"""
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
         cursor.execute("DELETE FROM ai_usage_logs")
         conn.commit()
-        conn.close()
         return True
     except Exception:
         return False
+    finally:
+        if conn is not None:
+            conn.close()
 
 def is_save_by_channel_folder_enabled() -> bool:
     """Kiểm tra xem tính năng lưu video theo thư mục riêng từng kênh có đang bật không (mặc định bật)"""
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
         cursor.execute("SELECT value FROM settings WHERE key = 'save_by_channel_folder'")
         row = cursor.fetchone()
-        conn.close()
         if not row:
             return True
         return bool(row["value"] == "1" or row["value"] is True or str(row["value"]).lower() == "true")
     except Exception:
         return True
+    finally:
+        if conn is not None:
+            conn.close()
 
 def get_linked_profile_ids(cursor, profile_id: int) -> List[int]:
     """

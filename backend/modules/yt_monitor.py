@@ -6,7 +6,8 @@ import urllib.error
 import xml.etree.ElementTree as ET
 from typing import List, Dict, Any, Optional
 from backend.database import get_connection, log_event, log_campaign_event
-from backend.modules.yt_downloader import yt_downloader
+from backend.modules.yt_downloader import yt_downloader, normalize_proxy_url, _get_ip_limiter_key, _ip_download_slot, resolve_cookies_file, cookie_fingerprint, classify_youtube_error
+from backend.modules import yt_guard
 
 import urllib.parse
 import threading
@@ -14,6 +15,17 @@ import concurrent.futures
 import yt_dlp
 
 _abort_scan_flag = threading.Event()
+_scan_all_lock = threading.Lock()
+MAX_SCAN_WORKERS = 10
+
+
+def _is_cooling_down(proxy: Optional[str] = None) -> bool:
+    try:
+        yt_guard.check_blocked(_get_ip_limiter_key(normalize_proxy_url(proxy)),
+                               cookie_fingerprint(resolve_cookies_file()))
+        return False
+    except yt_guard.YouTubeCooldown:
+        return True
 
 def abort_scan():
     _abort_scan_flag.set()
@@ -130,30 +142,41 @@ class YouTubeRSSMonitor:
         # =====================================================================
         # TẦNG 3: Fallback yt-dlp flat-playlist (hoàn toàn miễn phí, độc lập)
         # =====================================================================
+        if is_scan_aborted() or _is_cooling_down():
+            return new_videos
         try:
-            ydl_opts: Any = {
-                'quiet': True,
-                'extract_flat': True,
-                'playlist_items': f'1:{min(limit, 10)}',
-                'skip_download': True,
-                'no_warnings': True
-            }
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl: # type: ignore
-                channel_url = f"https://www.youtube.com/channel/{channel_id}/videos"
-                info = ydl.extract_info(channel_url, download=False)
-                for entry in (info.get('entries') or []):
-                    vid = entry.get('id')
-                    if vid:
-                        new_videos.append({
-                            "video_id": str(vid),
-                            "title": str(entry.get('title') or ''),
-                            "url": f"https://www.youtube.com/watch?v={vid}",
-                            "published_at": ""
-                        })
-                if new_videos:
-                    log_event("INFO", f"✅ [Fallback yt-dlp] Lấy thành công {len(new_videos)} video từ kênh {channel_id}")
+            with _ip_download_slot(None):
+                if is_scan_aborted() or _is_cooling_down():
                     return new_videos
+                ydl_opts: Any = {
+                    'quiet': True,
+                    'extract_flat': True,
+                    'playlist_items': f'1:{min(limit, 10)}',
+                    'skip_download': True,
+                    'no_warnings': True,
+                    'sleep_interval_requests': 1
+                }
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl: # type: ignore
+                    channel_url = f"https://www.youtube.com/channel/{channel_id}/videos"
+                    info = ydl.extract_info(channel_url, download=False)
+                    for entry in (info.get('entries') or []):
+                        vid = entry.get('id')
+                        if vid:
+                            new_videos.append({
+                                "video_id": str(vid),
+                                "title": str(entry.get('title') or ''),
+                                "url": f"https://www.youtube.com/watch?v={vid}",
+                                "published_at": ""
+                            })
+                    if new_videos:
+                        log_event("INFO", f"✅ [Fallback yt-dlp] Lấy thành công {len(new_videos)} video từ kênh {channel_id}")
+                        return new_videos
         except Exception as ytdlp_err:
+            if "aborted by user" in str(ytdlp_err).lower():
+                return new_videos
+            if classify_youtube_error(str(ytdlp_err))["type"] == "BOT_DETECTION":
+                if yt_guard.mark_blocked("direct", cookie_fingerprint(resolve_cookies_file())):
+                    log_event("WARNING", "YouTube chặn bot khi quét fallback yt-dlp: tạm nghỉ tải 1 giờ trên 'direct'.")
             log_event("WARNING", f"Fallback yt-dlp cho kênh {channel_id} thất bại: {ytdlp_err}")
 
         return new_videos
@@ -208,17 +231,19 @@ class YouTubeRSSMonitor:
             return
 
         conn = get_connection()
-        cursor = conn.cursor()
-        cursor.execute("SELECT id FROM videos WHERE yt_video_id = ?", (video_id,))
-        v_row = cursor.fetchone()
-        video_db_id = v_row["id"] if v_row else None
+        try:
+            cursor = conn.cursor()
+            cursor.execute("SELECT id FROM videos WHERE yt_video_id = ?", (video_id,))
+            v_row = cursor.fetchone()
+            video_db_id = v_row["id"] if v_row else None
 
-        if force_campaign_id:
-            cursor.execute("SELECT * FROM campaigns WHERE id = ?", (force_campaign_id,))
-        else:
-            cursor.execute("SELECT * FROM campaigns WHERE is_active = 1")
-        campaign_candidates = [dict(r) for r in cursor.fetchall()]
-        conn.close()
+            if force_campaign_id:
+                cursor.execute("SELECT * FROM campaigns WHERE id = ?", (force_campaign_id,))
+            else:
+                cursor.execute("SELECT * FROM campaigns WHERE is_active = 1")
+            campaign_candidates = [dict(r) for r in cursor.fetchall()]
+        finally:
+            conn.close()
 
         matched_campaigns = []
         for camp in campaign_candidates:
@@ -250,6 +275,7 @@ class YouTubeRSSMonitor:
                 clean_ch = re.sub(r'[^a-zA-Z0-9_]', '', channel_name or '')
                 default_tags = f"#{clean_ch} #shorts #viral" if clean_ch else "#shorts #viral"
                 if video_db_id:
+                    conn = None
                     try:
                         conn = get_connection()
                         cursor = conn.cursor()
@@ -259,9 +285,11 @@ class YouTubeRSSMonitor:
                             WHERE id = ?
                         """, (file_path, video_title, default_tags, effective_duration, video_db_id))
                         conn.commit()
-                        conn.close()
                     except Exception as db_err:
                         log_event("WARNING", f"Lỗi cập nhật DB cho video Shorts {video_id}: {db_err}")
+                    finally:
+                        if conn is not None:
+                            conn.close()
                 return
             else:
                 if not channel_obj or channel_obj.get("auto_render", 1):
@@ -318,10 +346,12 @@ class YouTubeRSSMonitor:
                     log_event("INFO", f"[RSS WORKER] Bỏ qua xử lý video {video_id} do Scheduler đã tạm dừng.")
                     break
                 conn_chk = get_connection()
-                cursor_chk = conn_chk.cursor()
-                cursor_chk.execute("SELECT is_active FROM campaigns WHERE id = ?", (cid,))
-                c_row = cursor_chk.fetchone()
-                conn_chk.close()
+                try:
+                    cursor_chk = conn_chk.cursor()
+                    cursor_chk.execute("SELECT is_active FROM campaigns WHERE id = ?", (cid,))
+                    c_row = cursor_chk.fetchone()
+                finally:
+                    conn_chk.close()
                 if not c_row or c_row["is_active"] != 1:
                     log_campaign_event(cid, "INFO", "pipeline", f"Bỏ qua render video {video_id} do chiến dịch '{camp.get('name')}' đã tạm dừng.")
                     continue
@@ -338,6 +368,7 @@ class YouTubeRSSMonitor:
                 default_tags = f"#{clean_ch} #shorts #viral" if clean_ch else "#shorts #viral"
 
                 if video_db_id:
+                    conn = None
                     try:
                         conn = get_connection()
                         cursor = conn.cursor()
@@ -347,9 +378,11 @@ class YouTubeRSSMonitor:
                             WHERE id = ?
                         """, (file_path, video_title, default_tags, effective_duration, video_db_id))
                         conn.commit()
-                        conn.close()
                     except Exception as db_err:
                         log_event("WARNING", f"Lỗi cập nhật DB cho video Shorts {video_id}: {db_err}")
+                    finally:
+                        if conn is not None:
+                            conn.close()
 
                 if camp.get("auto_upload") == 0:
                     log_campaign_event(cid, "INFO", "distribute", f"Video Shorts '{video_title}' đã sẵn sàng tại {file_path}. Bỏ qua đăng lên TikTok do chiến dịch chọn 'Chỉ render'.")
@@ -651,6 +684,7 @@ class YouTubeRSSMonitor:
 
         ch_id = channel_obj.get("channel_id") if channel_obj else None
         if force_campaign_id or ch_id:
+            conn = None
             try:
                 conn = get_connection()
                 cursor = conn.cursor()
@@ -660,23 +694,28 @@ class YouTubeRSSMonitor:
                     cursor.execute("SELECT download_dir FROM campaigns WHERE is_active = 1 AND (channel_ids LIKE ? OR channel_id = ?)",
                                    (f'%"{ch_id}"%', ch_id))
                 row = cursor.fetchone()
-                conn.close()
                 if row and row["download_dir"] and row["download_dir"].strip() and row["download_dir"].strip() not in ("data/downloads", "default"):
                     return row["download_dir"].strip()
             except Exception:
                 pass
+            finally:
+                if conn is not None:
+                    conn.close()
 
         # Fallback về cấu hình mặc định toàn cục từ Settings DB (hoặc AppData/Roaming/ClipFlow/downloads)
+        conn_s = None
         try:
-            conn = get_connection()
-            cursor = conn.cursor()
+            conn_s = get_connection()
+            cursor = conn_s.cursor()
             cursor.execute("SELECT value FROM settings WHERE key = 'default_download_dir'")
             row_s = cursor.fetchone()
-            conn.close()
             if row_s and row_s["value"] and row_s["value"].strip():
                 return row_s["value"].strip()
         except Exception:
             pass
+        finally:
+            if conn_s is not None:
+                conn_s.close()
 
         from backend.config import DEFAULT_DOWNLOADS_DIR
         return str(DEFAULT_DOWNLOADS_DIR).replace("\\", "/")
@@ -693,16 +732,19 @@ class YouTubeRSSMonitor:
 
         # === Global defaults (ưu tiên cài đặt người dùng trong Settings DB) ===
         global_render_dir = str(DEFAULT_RENDERED_DIR).replace("\\", "/")
+        conn_g = None
         try:
             conn_g = get_connection()
             cursor_g = conn_g.cursor()
             cursor_g.execute("SELECT value FROM settings WHERE key = 'default_render_dir'")
             row_gr = cursor_g.fetchone()
-            conn_g.close()
             if row_gr and row_gr["value"] and row_gr["value"].strip():
                 global_render_dir = row_gr["value"].strip().replace("\\", "/")
         except Exception:
             pass
+        finally:
+            if conn_g is not None:
+                conn_g.close()
 
         global_bgm_folder = ""
         global_bgm_volume = 0.15
@@ -822,12 +864,12 @@ class YouTubeRSSMonitor:
         global_disable_shorts = False
 
         # Thử đọc settings từ DB nếu có
+        conn = None
         try:
             conn = get_connection()
             cursor = conn.cursor()
             cursor.execute("SELECT key, value FROM settings WHERE key IN ('ENABLE_DYNAMIC_SUBTITLES', 'SUBTITLE_STYLE', 'SUBTITLE_POSITION')")
             s_dict = dict(cursor.fetchall())
-            conn.close()
             if "ENABLE_DYNAMIC_SUBTITLES" in s_dict:
                 global_enable_subs = s_dict["ENABLE_DYNAMIC_SUBTITLES"].lower() in ("true", "1", "yes")
             if "SUBTITLE_STYLE" in s_dict and s_dict["SUBTITLE_STYLE"]:
@@ -836,6 +878,9 @@ class YouTubeRSSMonitor:
                 global_sub_pos = s_dict["SUBTITLE_POSITION"]
         except Exception:
             pass
+        finally:
+            if conn is not None:
+                conn.close()
 
         # 2. Chiến dịch (Campaign)
         camp_enable_subs = camp.get("subtitle_enabled") if camp else None
@@ -912,41 +957,42 @@ class YouTubeRSSMonitor:
         Ưu tiên chặt chẽ: Kênh (Channel) > Chiến dịch (Campaign) > Toàn cục (Global).
         """
         conn = get_connection()
-        cursor = conn.cursor()
+        try:
+            cursor = conn.cursor()
 
-        # 1. Đọc cài đặt toàn cục (Global)
-        cursor.execute("SELECT key, value FROM settings WHERE key IN ('download_min_duration', 'download_max_duration', 'download_include_shorts', 'download_include_longform')")
-        db_s = dict(cursor.fetchall())
-        global_min = int(db_s.get("download_min_duration", 300))
-        global_max = int(db_s.get("download_max_duration", 3600))
-        global_shorts = db_s.get("download_include_shorts", "1") == "1"
-        global_longform = db_s.get("download_include_longform", "0") == "1"
+            # 1. Đọc cài đặt toàn cục (Global)
+            cursor.execute("SELECT key, value FROM settings WHERE key IN ('download_min_duration', 'download_max_duration', 'download_include_shorts', 'download_include_longform')")
+            db_s = dict(cursor.fetchall())
+            global_min = int(db_s.get("download_min_duration", 300))
+            global_max = int(db_s.get("download_max_duration", 3600))
+            global_shorts = db_s.get("download_include_shorts", "1") == "1"
+            global_longform = db_s.get("download_include_longform", "0") == "1"
 
-        # 2. Tìm chiến dịch liên kết (Campaign)
-        camp_row = None
-        if force_campaign_id:
-            cursor.execute("SELECT min_video_duration, max_video_duration, include_shorts, include_longform FROM campaigns WHERE id = ?", (force_campaign_id,))
-            camp_row = cursor.fetchone()
-        else:
-            cursor.execute("SELECT id, channel_id, channel_ids, min_video_duration, max_video_duration, include_shorts, include_longform FROM campaigns WHERE is_active = 1")
-            for r in cursor.fetchall():
-                c_dict = dict(r)
-                c_ch_ids = []
-                try:
-                    c_ch_ids = json.loads(c_dict.get("channel_ids") or "[]")
-                except Exception:
-                    pass
-                if not c_ch_ids and c_dict.get("channel_id"):
-                    c_ch_ids = [c_dict["channel_id"]]
-                if channel_id in c_ch_ids:
-                    camp_row = r
-                    break
+            # 2. Tìm chiến dịch liên kết (Campaign)
+            camp_row = None
+            if force_campaign_id:
+                cursor.execute("SELECT min_video_duration, max_video_duration, include_shorts, include_longform FROM campaigns WHERE id = ?", (force_campaign_id,))
+                camp_row = cursor.fetchone()
+            else:
+                cursor.execute("SELECT id, channel_id, channel_ids, min_video_duration, max_video_duration, include_shorts, include_longform FROM campaigns WHERE is_active = 1")
+                for r in cursor.fetchall():
+                    c_dict = dict(r)
+                    c_ch_ids = []
+                    try:
+                        c_ch_ids = json.loads(c_dict.get("channel_ids") or "[]")
+                    except Exception:
+                        pass
+                    if not c_ch_ids and c_dict.get("channel_id"):
+                        c_ch_ids = [c_dict["channel_id"]]
+                    if channel_id in c_ch_ids:
+                        camp_row = r
+                        break
 
-        # 3. Đọc cài đặt riêng của kênh (Channel)
-        cursor.execute("SELECT min_video_duration, max_video_duration, include_shorts, include_longform FROM channels WHERE channel_id = ?", (channel_id,))
-        channel_row = cursor.fetchone()
-
-        conn.close()
+            # 3. Đọc cài đặt riêng của kênh (Channel)
+            cursor.execute("SELECT min_video_duration, max_video_duration, include_shorts, include_longform FROM channels WHERE channel_id = ?", (channel_id,))
+            channel_row = cursor.fetchone()
+        finally:
+            conn.close()
 
         eff_min = global_min
         eff_max = global_max
@@ -987,46 +1033,54 @@ class YouTubeRSSMonitor:
                 return int(scheduler.max_videos_per_scan)
         except Exception:
             pass
+        conn = None
         try:
             conn = get_connection()
             cursor = conn.cursor()
             cursor.execute("SELECT value FROM settings WHERE key = 'max_videos_per_scan'")
             row = cursor.fetchone()
-            conn.close()
             if row and row["value"]:
                 return max(1, int(row["value"]))
         except Exception:
             pass
+        finally:
+            if conn is not None:
+                conn.close()
         return 5
 
     def is_video_already_downloaded(self, yt_video_id: str) -> bool:
         """Kiểm tra video đã từng được tải về hay chưa (kiểm tra cả download_history vĩnh viễn và videos)"""
         if not yt_video_id:
             return False
+        conn = None
         try:
             conn = get_connection()
             cursor = conn.cursor()
             cursor.execute("""
                 SELECT 1 FROM download_history WHERE yt_video_id = ?
                 UNION
-                SELECT 1 FROM videos WHERE yt_video_id = ?
+                SELECT 1 FROM videos WHERE yt_video_id = ? AND COALESCE(status, '') != 'error'
                 LIMIT 1
             """, (yt_video_id, yt_video_id))
             row = cursor.fetchone()
-            conn.close()
             return row is not None
         except Exception:
             return False
+        finally:
+            if conn is not None:
+                conn.close()
 
     def scan_single_channel(self, channel_id: str, force_campaign_id: Optional[int] = None, max_videos: Optional[int] = None) -> Dict[str, Any]:
         """Quét ngay lập tức 1 kênh cụ thể và tải video mới nếu có"""
         if is_scan_aborted():
             return {"status": "stopped", "message": "Quét bị dừng bởi người dùng", "new_videos": 0}
         conn = get_connection()
-        cursor = conn.cursor()
-        cursor.execute("SELECT * FROM channels WHERE channel_id = ?", (channel_id,))
-        row = cursor.fetchone()
-        conn.close()
+        try:
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM channels WHERE channel_id = ?", (channel_id,))
+            row = cursor.fetchone()
+        finally:
+            conn.close()
 
         if not row:
             return {"status": "error", "message": "Không tìm thấy kênh trong danh sách theo dõi", "new_videos": 0}
@@ -1034,6 +1088,11 @@ class YouTubeRSSMonitor:
         ch = dict(row)
         proxy = ch.get("custom_proxy") or None
         target_dir = self.get_effective_download_dir(ch, force_campaign_id)
+
+        if _is_cooling_down(proxy):
+            msg = "YouTube đang chặn bot, đang tạm nghỉ. Thử lại sau."
+            log_event("WARNING", msg)
+            return {"status": "error", "message": msg, "new_videos": 0}
 
         videos = self.check_channel_rss(channel_id)
         new_downloads = 0
@@ -1067,6 +1126,9 @@ class YouTubeRSSMonitor:
                 log_event("INFO", f"Kênh '{ch_name}': Đã đạt giới hạn tối đa {effective_cap} video cho lần quét này.")
                 break
 
+            if _is_cooling_down(proxy):
+                break
+
             vid = v["video_id"]
             if not self.is_video_already_downloaded(vid):
                 log_event("INFO", f"Phát hiện video mới từ kênh '{ch_name}': {v['title']}")
@@ -1080,7 +1142,7 @@ class YouTubeRSSMonitor:
                     include_shorts=inc_shorts,
                     include_longform=inc_longform
                 )
-                if res:
+                if isinstance(res, dict) and res.get("success"):
                     new_downloads += 1
                     new_items.append({"title": v["title"], "video_id": vid})
 
@@ -1112,6 +1174,9 @@ class YouTubeRSSMonitor:
         proxy = ch.get("custom_proxy") or None
         target_dir = self.get_effective_download_dir(ch)
 
+        if _is_cooling_down(proxy):
+            return 0
+
         videos = self.check_channel_rss(ch_id)
         if not videos:
             return 0
@@ -1129,6 +1194,9 @@ class YouTubeRSSMonitor:
 
             if max_per_channel > 0 and channel_downloaded >= max_per_channel:
                 break
+            if _is_cooling_down(proxy):
+                break
+
             vid = v["video_id"]
             if not self.is_video_already_downloaded(vid):
                 log_event("INFO", f"Phát hiện video mới từ kênh '{ch_name}': {v['title']}")
@@ -1142,7 +1210,7 @@ class YouTubeRSSMonitor:
                     include_shorts=inc_shorts,
                     include_longform=inc_longform
                 )
-                if res:
+                if isinstance(res, dict) and res.get("success"):
                     channel_downloaded += 1
                     self.handle_video_post_download(
                         file_path=str(res.get("file_path") or ""),
@@ -1156,17 +1224,29 @@ class YouTubeRSSMonitor:
         return channel_downloaded
 
     def scan_all_monitored_channels(self, max_per_channel: int = 5, delay: float = 2.0, max_workers: Optional[int] = None) -> int:
+        """Chỉ cho phép một lần quét toàn bộ chạy tại một thời điểm"""
+        if not _scan_all_lock.acquire(blocking=False):
+            log_event("WARNING", "[RSS WORKER] Lần quét trước chưa xong, bỏ qua lần quét này.")
+            return 0
+        try:
+            return self._scan_all_channels(max_per_channel, delay, max_workers)
+        finally:
+            _scan_all_lock.release()
+
+    def _scan_all_channels(self, max_per_channel: int, delay: float, max_workers: Optional[int]) -> int:
         """Quét toàn bộ danh sách kênh theo dõi đang hoạt động (hỗ trợ cả đa luồng ThreadPool cho 3000-4000 kênh)"""
         conn = get_connection()
-        cursor = conn.cursor()
-        cursor.execute("SELECT * FROM channels WHERE is_active = 1 AND auto_download = 1")
-        channels = [dict(r) for r in cursor.fetchall()]
+        try:
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM channels WHERE is_active = 1 AND auto_download = 1")
+            channels = [dict(r) for r in cursor.fetchall()]
 
-        if max_workers is None:
-            cursor.execute("SELECT value FROM settings WHERE key = 'rss_concurrent_workers'")
-            row = cursor.fetchone()
-            max_workers = int(row["value"]) if row and row["value"] else 15
-        conn.close()
+            if max_workers is None:
+                cursor.execute("SELECT value FROM settings WHERE key = 'rss_concurrent_workers'")
+                row = cursor.fetchone()
+                max_workers = int(row["value"]) if row and row["value"] else 3
+        finally:
+            conn.close()
 
         if not channels:
             return 0
@@ -1190,7 +1270,7 @@ class YouTubeRSSMonitor:
             return total_new_downloaded
 
         # Đa luồng song song (High-Concurrency RSS Thread Pool cho 3000-4000 kênh)
-        active_workers = max(1, min(max_workers, len(channels), 50))
+        active_workers = max(1, min(max_workers, len(channels), MAX_SCAN_WORKERS))
         log_event("INFO", f"[RSS WORKER] 🚀 Bắt đầu quét đa luồng {len(channels)} kênh theo dõi với {active_workers} workers song song...")
 
         total_new_downloaded = 0

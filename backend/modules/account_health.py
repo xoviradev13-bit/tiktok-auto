@@ -31,6 +31,7 @@ class AccountHealthManager:
 
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
+        conn = None
         try:
             conn = get_connection()
             cursor = conn.cursor()
@@ -42,9 +43,11 @@ class AccountHealthManager:
             WHERE gpm_id = ?
             ''', (status, error_reason, now_str, gpm_id))
             conn.commit()
-            conn.close()
         except Exception as e:
             logger.error(f"Lỗi cập nhật trạng thái profile {gpm_id} vào DB: {e}")
+        finally:
+            if conn is not None:
+                conn.close()
 
         # Ghi log cảnh báo tùy theo mức độ nghiêm trọng
         if status in ["banned", "restricted"]:
@@ -81,6 +84,16 @@ class AccountHealthManager:
                 if gpm_id:
                     self.update_health_status(gpm_id, res["status"], res["reason"])
                 return res
+
+            try:
+                from backend.modules.tiktok_captcha import try_solve_tiktok_captcha, CAPTCHA_FAIL_MESSAGE
+                if not try_solve_tiktok_captcha(page):
+                    res = {"healthy": False, "status": "checkpoint", "reason": CAPTCHA_FAIL_MESSAGE}
+                    if gpm_id:
+                        self.update_health_status(gpm_id, res["status"], res["reason"])
+                    return res
+            except Exception as e_cap:
+                logger.warning(f"Bỏ qua giải captcha vì lỗi: {e_cap}")
 
             # 2. Quét DOM bằng JavaScript để tìm thông điệp cảnh báo
             health_check_js = """
@@ -157,12 +170,12 @@ class AccountHealthManager:
 
     def is_account_eligible_to_post(self, gpm_id: str) -> bool:
         """Kiểm tra tài khoản có đang ở trạng thái active để được phép đăng video không"""
+        conn = None
         try:
             conn = get_connection()
             cursor = conn.cursor()
             cursor.execute("SELECT status, status_reason FROM gpm_profiles WHERE gpm_id = ?", (gpm_id,))
             row = cursor.fetchone()
-            conn.close()
 
             if not row:
                 return False
@@ -170,5 +183,8 @@ class AccountHealthManager:
             return row["status"] in ("active", "", None)
         except Exception:
             return True
+        finally:
+            if conn is not None:
+                conn.close()
 
 account_health = AccountHealthManager()

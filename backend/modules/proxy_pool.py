@@ -388,6 +388,7 @@ class ProxyPoolManager:
 
         # Đếm số profile đang sử dụng mỗi proxy
         usage_counts: Dict[str, int] = {}
+        conn = None
         try:
             conn = get_connection()
             cur = conn.cursor()
@@ -397,9 +398,11 @@ class ProxyPoolManager:
                 for p in self.proxies.values():
                     if p.raw_proxy_url == p_url or p.key in p_url or p.standard_format in p_url:
                         usage_counts[p.key] = usage_counts.get(p.key, 0) + row["cnt"]
-            conn.close()
         except Exception:
             pass
+        finally:
+            if conn is not None:
+                conn.close()
 
         for p_data in proxies_list:
             p_data["assigned_count"] = usage_counts.get(p_data["key"], 0)
@@ -487,6 +490,7 @@ class ProxyPoolManager:
 
         # Đếm số profile đang dùng mỗi IP để cân bằng tải (Least-Loaded)
         usage = {p.key: 0 for p in candidates}
+        conn = None
         try:
             conn = get_connection()
             cur = conn.cursor()
@@ -496,9 +500,11 @@ class ProxyPoolManager:
                 for p in candidates:
                     if p.raw_proxy_url == p_url or p.key in p_url:
                         usage[p.key] += row["cnt"]
-            conn.close()
         except Exception:
             pass
+        finally:
+            if conn is not None:
+                conn.close()
 
         # Chọn IP có ít profile nhất
         sorted_candidates = sorted(candidates, key=lambda p: usage[p.key])
@@ -510,35 +516,38 @@ class ProxyPoolManager:
         is_direct = target == "" or target.lower() in ("none", "direct")
 
         conn = get_connection()
-        cur = conn.cursor()
+        try:
+            cur = conn.cursor()
 
-        if is_direct:
-            cur.execute("UPDATE gpm_profiles SET raw_proxy = '', country = 'NONE' WHERE gpm_id = ?", (gpm_id,))
+            if is_direct:
+                cur.execute("UPDATE gpm_profiles SET raw_proxy = '', country = 'NONE' WHERE gpm_id = ?", (gpm_id,))
+                conn.commit()
+                conn.close()
+                conn = None
+                gpm_client.update_profile_proxy(gpm_id, "")
+                log_event("INFO", f"🌐 Đã gỡ bỏ Proxy cho profile {gpm_id} (Dùng Direct IP)")
+                return {
+                    "success": True,
+                    "gpm_id": gpm_id,
+                    "proxy_url": "",
+                    "ip_key": "",
+                    "country": "NONE",
+                    "country_name": "Direct (Không dùng Proxy)",
+                    "flag": "🌐"
+                }
+
+            item = self.find_proxy(target)
+            if not item:
+                return {"success": False, "error": f"Không tìm thấy IP Proxy '{target}' trong kho"}
+
+            proxy_str = item.standard_format
+            country = item.country
+
+            cur.execute("UPDATE gpm_profiles SET raw_proxy = ?, country = ? WHERE gpm_id = ?", (proxy_str, country, gpm_id))
             conn.commit()
-            conn.close()
-            gpm_client.update_profile_proxy(gpm_id, "")
-            log_event("INFO", f"🌐 Đã gỡ bỏ Proxy cho profile {gpm_id} (Dùng Direct IP)")
-            return {
-                "success": True,
-                "gpm_id": gpm_id,
-                "proxy_url": "",
-                "ip_key": "",
-                "country": "NONE",
-                "country_name": "Direct (Không dùng Proxy)",
-                "flag": "🌐"
-            }
-
-        item = self.find_proxy(target)
-        if not item:
-            conn.close()
-            return {"success": False, "error": f"Không tìm thấy IP Proxy '{target}' trong kho"}
-
-        proxy_str = item.standard_format
-        country = item.country
-
-        cur.execute("UPDATE gpm_profiles SET raw_proxy = ?, country = ? WHERE gpm_id = ?", (proxy_str, country, gpm_id))
-        conn.commit()
-        conn.close()
+        finally:
+            if conn is not None:
+                conn.close()
 
         # Đồng bộ sang GPMLogin API (định dạng chuẩn ip:port:user:pass)
         gpm_synced = gpm_client.update_profile_proxy(gpm_id, proxy_str)
@@ -574,97 +583,99 @@ class ProxyPoolManager:
             return {"success": False, "error": "Chưa chọn tài khoản nào để gán proxy"}
 
         conn = get_connection()
-        cur = conn.cursor()
-        total = len(gpm_ids)
-        assigned_count = 0
-        gpm_synced_count = 0
+        try:
+            cur = conn.cursor()
+            total = len(gpm_ids)
+            assigned_count = 0
+            gpm_synced_count = 0
 
-        sync_tasks: List[Tuple[str, str]] = []
+            sync_tasks: List[Tuple[str, str]] = []
 
-        if mode == "direct":
-            for gid in gpm_ids:
-                cur.execute("UPDATE gpm_profiles SET raw_proxy = '', country = 'NONE' WHERE gpm_id = ?", (gid,))
-                assigned_count += 1
-                sync_tasks.append((gid, ""))
-            conn.commit()
-            conn.close()
-
-            for gid, p_val in sync_tasks:
-                if gpm_client.update_profile_proxy(gid, p_val):
-                    gpm_synced_count += 1
-
-            log_event("INFO", f"🌐 Đã gỡ bỏ Proxy hàng loạt cho {assigned_count} profile (GPM Synced: {gpm_synced_count}).")
-            return {
-                "success": True,
-                "mode": mode,
-                "total": total,
-                "assigned": assigned_count,
-                "gpm_synced": gpm_synced_count,
-                "message": f"Đã chuyển {assigned_count} profile về mạng trực tiếp (Direct IP)"
-            }
-
-        if mode == "specific_ip":
-            item = self.find_proxy(target_value)
-            if not item:
+            if mode == "direct":
+                for gid in gpm_ids:
+                    cur.execute("UPDATE gpm_profiles SET raw_proxy = '', country = 'NONE' WHERE gpm_id = ?", (gid,))
+                    assigned_count += 1
+                    sync_tasks.append((gid, ""))
+                conn.commit()
                 conn.close()
-                return {"success": False, "error": f"Không tìm thấy IP Proxy '{target_value}'"}
+                conn = None
 
-            p_str = item.standard_format
-            cntry = item.country
-            for gid in gpm_ids:
+                for gid, p_val in sync_tasks:
+                    if gpm_client.update_profile_proxy(gid, p_val):
+                        gpm_synced_count += 1
+
+                log_event("INFO", f"🌐 Đã gỡ bỏ Proxy hàng loạt cho {assigned_count} profile (GPM Synced: {gpm_synced_count}).")
+                return {
+                    "success": True,
+                    "mode": mode,
+                    "total": total,
+                    "assigned": assigned_count,
+                    "gpm_synced": gpm_synced_count,
+                    "message": f"Đã chuyển {assigned_count} profile về mạng trực tiếp (Direct IP)"
+                }
+
+            if mode == "specific_ip":
+                item = self.find_proxy(target_value)
+                if not item:
+                    return {"success": False, "error": f"Không tìm thấy IP Proxy '{target_value}'"}
+
+                p_str = item.standard_format
+                cntry = item.country
+                for gid in gpm_ids:
+                    cur.execute("UPDATE gpm_profiles SET raw_proxy = ?, country = ? WHERE gpm_id = ?", (p_str, cntry, gid))
+                    assigned_count += 1
+                    sync_tasks.append((gid, p_str))
+                conn.commit()
+                conn.close()
+                conn = None
+
+                for gid, p_val in sync_tasks:
+                    if gpm_client.update_profile_proxy(gid, p_val):
+                        gpm_synced_count += 1
+
+                log_event("INFO", f"⚡ Đã gán IP {item.key} ({cntry}) cho {assigned_count} profile (GPM Synced: {gpm_synced_count}).")
+                return {
+                    "success": True,
+                    "mode": mode,
+                    "total": total,
+                    "assigned": assigned_count,
+                    "gpm_synced": gpm_synced_count,
+                    "ip": item.key,
+                    "country": cntry,
+                    "message": f"Đã gán IP {item.key} ({cntry}) cho {assigned_count} profile"
+                }
+
+            # Lựa chọn danh sách IP pool để phân bổ (Round-Robin)
+            pool: List[ProxyItem] = []
+            if mode == "by_country":
+                cntry = (target_value or "").strip().upper()
+                pool = [p for p in self.proxies.values() if p.country.upper() == cntry and p.status != "blocked"]
+                if not pool:
+                    pool = [p for p in self.proxies.values() if p.country.upper() == cntry]
+                if not pool:
+                    return {"success": False, "error": f"Không có IP nào thuộc quốc gia {cntry}"}
+            else:
+                # Round-robin trên toàn bộ IP active (hoặc tất cả nếu chưa test)
+                pool = [p for p in self.proxies.values() if p.status != "blocked"]
+                if not pool:
+                    pool = list(self.proxies.values())
+                if not pool:
+                    return {"success": False, "error": "Kho IP trống! Hãy thêm file proxy vào data/vpn_configs/"}
+
+            # Phân bổ đều các IP trong pool
+            pool_len = len(pool)
+            for idx, gid in enumerate(gpm_ids):
+                item = pool[idx % pool_len]
+                p_str = item.standard_format
+                cntry = item.country
                 cur.execute("UPDATE gpm_profiles SET raw_proxy = ?, country = ? WHERE gpm_id = ?", (p_str, cntry, gid))
                 assigned_count += 1
                 sync_tasks.append((gid, p_str))
+
             conn.commit()
-            conn.close()
-
-            for gid, p_val in sync_tasks:
-                if gpm_client.update_profile_proxy(gid, p_val):
-                    gpm_synced_count += 1
-
-            log_event("INFO", f"⚡ Đã gán IP {item.key} ({cntry}) cho {assigned_count} profile (GPM Synced: {gpm_synced_count}).")
-            return {
-                "success": True,
-                "mode": mode,
-                "total": total,
-                "assigned": assigned_count,
-                "gpm_synced": gpm_synced_count,
-                "ip": item.key,
-                "country": cntry,
-                "message": f"Đã gán IP {item.key} ({cntry}) cho {assigned_count} profile"
-            }
-
-        # Lựa chọn danh sách IP pool để phân bổ (Round-Robin)
-        pool: List[ProxyItem] = []
-        if mode == "by_country":
-            cntry = (target_value or "").strip().upper()
-            pool = [p for p in self.proxies.values() if p.country.upper() == cntry and p.status != "blocked"]
-            if not pool:
-                pool = [p for p in self.proxies.values() if p.country.upper() == cntry]
-            if not pool:
+        finally:
+            if conn is not None:
                 conn.close()
-                return {"success": False, "error": f"Không có IP nào thuộc quốc gia {cntry}"}
-        else:
-            # Round-robin trên toàn bộ IP active (hoặc tất cả nếu chưa test)
-            pool = [p for p in self.proxies.values() if p.status != "blocked"]
-            if not pool:
-                pool = list(self.proxies.values())
-            if not pool:
-                conn.close()
-                return {"success": False, "error": "Kho IP trống! Hãy thêm file proxy vào data/vpn_configs/"}
-
-        # Phân bổ đều các IP trong pool
-        pool_len = len(pool)
-        for idx, gid in enumerate(gpm_ids):
-            item = pool[idx % pool_len]
-            p_str = item.standard_format
-            cntry = item.country
-            cur.execute("UPDATE gpm_profiles SET raw_proxy = ?, country = ? WHERE gpm_id = ?", (p_str, cntry, gid))
-            assigned_count += 1
-            sync_tasks.append((gid, p_str))
-
-        conn.commit()
-        conn.close()
 
         for gid, p_val in sync_tasks:
             if gpm_client.update_profile_proxy(gid, p_val):

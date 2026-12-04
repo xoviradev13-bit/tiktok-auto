@@ -1327,7 +1327,12 @@ async function openNewCampaignModal() {
     const newRepDelay = document.getElementById('campaignReplyCommentsDelaySelect');
     if (newRepDelay) newRepDelay.value = '20';
 
-    // Reset Warmup Only Mode
+    // Reset Warmup & Warmup Only Modes
+    const newWarmupSwitch = document.getElementById('campaignWarmupSwitch');
+    if (newWarmupSwitch) {
+        newWarmupSwitch.checked = false;
+        delete newWarmupSwitch.dataset.prevChecked;
+    }
     const newWarmupOnlySwitch = document.getElementById('campaignWarmupOnlySwitch');
     if (newWarmupOnlySwitch) newWarmupOnlySwitch.checked = false;
     toggleCampaignWarmupOnly('new', false);
@@ -1783,15 +1788,20 @@ function selectAllCampaignGpm(select) {
     syncCampaignDuplicateCheckboxes('new');
 }
 
-function filterCampaignChannelList(query) {
-    const q = (query !== undefined ? query : (document.getElementById('campaignChannelFilterInput')?.value || '')).toLowerCase().trim();
-    const groupFilter = document.getElementById('campaignChannelGroupFilter')?.value || 'all';
-    const items = document.querySelectorAll('#campaignChannelsList .multi-select-item');
+function _filterCampaignChannelItems(listId, filterInputId, groupFilterId, emptyNoticeId, query) {
+    const q = (query !== undefined ? query : (document.getElementById(filterInputId)?.value || '')).toLowerCase().trim();
+    const groupFilter = document.getElementById(groupFilterId)?.value || 'all';
+    const chListEl = document.getElementById(listId);
+    if (!chListEl) return;
+
+    const items = chListEl.querySelectorAll('.multi-select-item');
     let visibleCount = 0;
     items.forEach(item => {
-        const text = item.textContent.toLowerCase();
+        if (item.dataset.search === undefined) {
+            item.dataset.search = item.textContent.toLowerCase();
+        }
         const groupId = item.getAttribute('data-group-id') || '';
-        const matchQuery = !q || text.includes(q);
+        const matchQuery = !q || item.dataset.search.includes(q);
         let matchGroup = true;
         if (groupFilter === 'ungrouped') {
             matchGroup = !groupId || groupId === '0' || groupId === 'null';
@@ -1799,28 +1809,38 @@ function filterCampaignChannelList(query) {
             matchGroup = (String(groupId) === String(groupFilter));
         }
         const show = matchQuery && matchGroup;
-        item.style.display = show ? 'flex' : 'none';
+        const targetDisplay = show ? 'flex' : 'none';
+        if (item.style.display !== targetDisplay) {
+            item.style.display = targetDisplay;
+        }
         if (show) visibleCount++;
     });
 
-    const chListEl = document.getElementById('campaignChannelsList');
-    if (chListEl) {
-        let emptyEl = document.getElementById('newChannelFilterEmptyNotice');
-        if (visibleCount === 0 && items.length > 0) {
-            if (!emptyEl) {
-                emptyEl = document.createElement('div');
-                emptyEl.id = 'newChannelFilterEmptyNotice';
-                emptyEl.className = 'text-muted text-center py-3';
-                emptyEl.style.fontSize = '12px';
-                emptyEl.innerHTML = '<i class="fa-solid fa-circle-info" style="margin-right:6px; color:var(--accent-cyan);"></i> Không có kênh nào trong nhóm này.';
-                chListEl.appendChild(emptyEl);
-            } else {
-                emptyEl.style.display = 'block';
-            }
-        } else if (emptyEl) {
-            emptyEl.style.display = 'none';
+    let emptyEl = document.getElementById(emptyNoticeId);
+    if (visibleCount === 0 && items.length > 0) {
+        if (!emptyEl) {
+            emptyEl = document.createElement('div');
+            emptyEl.id = emptyNoticeId;
+            emptyEl.className = 'text-muted text-center py-3';
+            emptyEl.style.fontSize = '12px';
+            emptyEl.innerHTML = '<i class="fa-solid fa-circle-info" style="margin-right:6px; color:var(--accent-cyan);"></i> Không có kênh nào trong nhóm này.';
+            chListEl.appendChild(emptyEl);
+        } else if (emptyEl.style.display !== 'block') {
+            emptyEl.style.display = 'block';
         }
+    } else if (emptyEl && emptyEl.style.display !== 'none') {
+        emptyEl.style.display = 'none';
     }
+}
+
+function filterCampaignChannelList(query) {
+    _filterCampaignChannelItems(
+        'campaignChannelsList',
+        'campaignChannelFilterInput',
+        'campaignChannelGroupFilter',
+        'newChannelFilterEmptyNotice',
+        query
+    );
 }
 
 // Lọc danh sách account nhận video theo các nền tảng mục tiêu đã tick ở trên & ô tìm kiếm
@@ -1844,6 +1864,9 @@ function filterCampaignGpmAccounts(mode = 'new') {
     let visibleCount = 0;
 
     items.forEach(item => {
+        if (item.dataset.search === undefined) {
+            item.dataset.search = item.textContent.toLowerCase();
+        }
         const plat = (item.getAttribute('data-platform') || 'tiktok').toLowerCase();
         const groupName = item.getAttribute('data-group-name') || '';
         const input = item.querySelector('input');
@@ -1851,7 +1874,7 @@ function filterCampaignGpmAccounts(mode = 'new') {
         const pickerEl = gpmId ? document.getElementById(`channel-picker-${gpmId}`) : null;
 
         const matchPlatform = activePlatforms.has(plat);
-        const matchQuery = !query || item.textContent.toLowerCase().includes(query);
+        const matchQuery = !query || item.dataset.search.includes(query);
         let matchGroup = true;
         if (groupFilter === 'ungrouped') {
             matchGroup = !groupName;
@@ -1860,14 +1883,14 @@ function filterCampaignGpmAccounts(mode = 'new') {
         }
 
         if (matchPlatform && matchQuery && matchGroup) {
-            item.style.display = 'flex';
+            if (item.style.display !== 'flex') item.style.display = 'flex';
             visibleCount++;
-            if (pickerEl && input && input.checked) {
+            if (pickerEl && input && input.checked && pickerEl.style.display !== 'block') {
                 pickerEl.style.display = 'block';
             }
         } else {
-            item.style.display = 'none';
-            if (pickerEl) {
+            if (item.style.display !== 'none') item.style.display = 'none';
+            if (pickerEl && pickerEl.style.display !== 'none') {
                 pickerEl.style.display = 'none';
             }
             // Nếu bị ẩn do bỏ chọn nền tảng thì tự động bỏ tick để tránh gửi nhầm
@@ -1935,9 +1958,13 @@ async function browseFolderForInput(inputId) {
     if (_isBrowsingFolderCampaign) return;
     _isBrowsingFolderCampaign = true;
     const input = document.getElementById(inputId);
-    showToast('Đang mở hộp thoại chọn thư mục Windows...');
+    const initialDir = (input && input.value ? input.value : '').trim();
     try {
-        const res = await fetch('/api/utils/browse-folder', { method: 'POST' });
+        const res = await fetch('/api/utils/browse-folder', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ initial_dir: initialDir || null }),
+        });
         const data = await res.json();
         if (data.status === 'success' && data.path) {
             if (input) input.value = data.path;
@@ -2022,15 +2049,17 @@ async function handleCreateCampaignSubmit(e) {
             return;
         }
         safeDailyLimit = Math.max(1, rawDailyLimit);
+    }
 
-        // 2. Validate post_schedule
+    if (autoUpload || isWarmupOnly) {
+        // 2. Validate post_schedule (áp dụng cho cả chiến dịch đăng bài và Chỉ Lướt Nuôi Nick)
         const scheduleInput = document.getElementById('campaignScheduleInput');
         const scheduleRaw = (scheduleInput?.value || '').trim();
         const rawSlots = scheduleRaw.split(',').map(s => s.trim()).filter(Boolean);
         const timeRegex = /^([0-1]?[0-9]|2[0-3]):[0-5][0-9]$/;
         const invalidSlot = rawSlots.find(s => !timeRegex.test(s));
         if (!rawSlots.length || invalidSlot) {
-            markInputError('campaignScheduleInput', `Khung giờ đăng không hợp lệ: "${invalidSlot || 'trống'}". Định dạng chuẩn: HH:MM`);
+            markInputError('campaignScheduleInput', `Khung giờ không hợp lệ: "${invalidSlot || 'trống'}". Định dạng chuẩn: HH:MM`);
             return;
         }
         const safeSlots = Array.from(new Set(rawSlots.map(s => {
@@ -2431,6 +2460,8 @@ function applyCampaignDataToEditForm(c, defData = {}) {
     setVal('editCampaignRandomDelaySelect', String(c.random_delay_minutes !== undefined ? c.random_delay_minutes : 10));
     setVal('editCampaignMinPostIntervalSelect', c.min_post_interval_minutes ? String(c.min_post_interval_minutes) : '');
 
+    const editWarmupSwitchEl = document.getElementById('editCampaignWarmupSwitch');
+    if (editWarmupSwitchEl) delete editWarmupSwitchEl.dataset.prevChecked;
     setCheck('editCampaignWarmupSwitch', c.warmup_mode === 1);
     const editWarmupOnly = document.getElementById('editCampaignWarmupOnlySwitch');
     if (editWarmupOnly) {
@@ -2829,43 +2860,13 @@ function selectAllEditCampaignGpm(select) {
 }
 
 function filterEditCampaignChannelList(query) {
-    const q = (query !== undefined ? query : (document.getElementById('editCampaignChannelFilterInput')?.value || '')).toLowerCase().trim();
-    const groupFilter = document.getElementById('editCampaignChannelGroupFilter')?.value || 'all';
-    const items = document.querySelectorAll('#editCampaignChannelsList .multi-select-item');
-    let visibleCount = 0;
-    items.forEach(item => {
-        const text = item.textContent.toLowerCase();
-        const groupId = item.getAttribute('data-group-id') || '';
-        const matchQuery = !q || text.includes(q);
-        let matchGroup = true;
-        if (groupFilter === 'ungrouped') {
-            matchGroup = !groupId || groupId === '0' || groupId === 'null';
-        } else if (groupFilter !== 'all') {
-            matchGroup = (String(groupId) === String(groupFilter));
-        }
-        const show = matchQuery && matchGroup;
-        item.style.display = show ? 'flex' : 'none';
-        if (show) visibleCount++;
-    });
-
-    const chListEl = document.getElementById('editCampaignChannelsList');
-    if (chListEl) {
-        let emptyEl = document.getElementById('editChannelFilterEmptyNotice');
-        if (visibleCount === 0 && items.length > 0) {
-            if (!emptyEl) {
-                emptyEl = document.createElement('div');
-                emptyEl.id = 'editChannelFilterEmptyNotice';
-                emptyEl.className = 'text-muted text-center py-3';
-                emptyEl.style.fontSize = '12px';
-                emptyEl.innerHTML = '<i class="fa-solid fa-circle-info" style="margin-right:6px; color:var(--accent-cyan);"></i> Không có kênh nào trong nhóm này.';
-                chListEl.appendChild(emptyEl);
-            } else {
-                emptyEl.style.display = 'block';
-            }
-        } else if (emptyEl) {
-            emptyEl.style.display = 'none';
-        }
-    }
+    _filterCampaignChannelItems(
+        'editCampaignChannelsList',
+        'editCampaignChannelFilterInput',
+        'editCampaignChannelGroupFilter',
+        'editChannelFilterEmptyNotice',
+        query
+    );
 }
 
 function filterEditCampaignGpmList(query) {
@@ -2934,15 +2935,17 @@ async function handleEditCampaignSubmit(e) {
             return;
         }
         safeDailyLimit = Math.max(1, rawDailyLimit);
+    }
 
-        // 2. Validate post_schedule
+    if (autoUpload || isWarmupOnly) {
+        // 2. Validate post_schedule (áp dụng cho cả chiến dịch đăng bài và Chỉ Lướt Nuôi Nick)
         const scheduleInput = document.getElementById('editCampaignScheduleInput');
         const scheduleRaw = (scheduleInput?.value || '').trim();
         const rawSlots = scheduleRaw.split(',').map(s => s.trim()).filter(Boolean);
         const timeRegex = /^([0-1]?[0-9]|2[0-3]):[0-5][0-9]$/;
         const invalidSlot = rawSlots.find(s => !timeRegex.test(s));
         if (!rawSlots.length || invalidSlot) {
-            markInputError('editCampaignScheduleInput', `Khung giờ đăng không hợp lệ: "${invalidSlot || 'trống'}". Định dạng chuẩn: HH:MM`);
+            markInputError('editCampaignScheduleInput', `Khung giờ không hợp lệ: "${invalidSlot || 'trống'}". Định dạng chuẩn: HH:MM`);
             return;
         }
         const safeSlots = Array.from(new Set(rawSlots.map(s => {

@@ -566,46 +566,56 @@ body.light-mode .badge-plat-tiktok {
     border: 1px solid #334155 !important;
     box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2) !important;
 }
+
 body.light-mode .badge-plat-youtube {
     background: #fee2e2 !important;
     color: #b91c1c !important;
     border: 1px solid #fca5a5 !important;
 }
+
 body.light-mode .badge-plat-facebook {
     background: #dbeafe !important;
     color: #1d4ed8 !important;
     border: 1px solid #bfdbfe !important;
 }
+
 body.light-mode .badge-plat-instagram {
     background: #fce7f3 !important;
     color: #be185d !important;
     border: 1px solid #fbcfe8 !important;
 }
+
 body.light-mode .badge-plat-douyin {
     background: #ccfbf1 !important;
     color: #0f766e !important;
     border: 1px solid #99f6e4 !important;
 }
-body.light-mode .badge-plat-rednote, body.light-mode .badge-plat-xiaohongshu {
+
+body.light-mode .badge-plat-rednote,
+body.light-mode .badge-plat-xiaohongshu {
     background: #ffe4e6 !important;
     color: #e11d48 !important;
     border: 1px solid #fecdd3 !important;
 }
+
 body.light-mode .badge-plat-bilibili {
     background: #e0f2fe !important;
     color: #0369a1 !important;
     border: 1px solid #bae6fd !important;
 }
+
 body.light-mode .badge-plat-weibo {
     background: #ffedd5 !important;
     color: #c2410c !important;
     border: 1px solid #fed7aa !important;
 }
+
 body.light-mode .badge-plat-direct {
     background: #e0f2fe !important;
     color: #0284c7 !important;
     border: 1px solid #bae6fd !important;
 }
+
 body.light-mode .badge-plat-local {
     background: #fef3c7 !important;
     color: #b45309 !important;
@@ -631,8 +641,7 @@ body.light-mode .data-table tr.row-saved:hover td:last-child:not([colspan]) {
 
 /* ── ALL 21 MODALS & INTERNAL DIALOG COMPONENTS (Light Mode) ── */
 body.light-mode .modal {
-    background: rgba(15, 23, 42, 0.45) !important;
-    backdrop-filter: blur(8px) !important;
+    background: rgba(15, 23, 42, 0.56) !important;
 }
 
 body.light-mode .modal-content {
@@ -1300,18 +1309,22 @@ body.light-mode #gpmBulkActionBar {
     border: 1px solid rgba(14, 165, 233, 0.4) !important;
     box-shadow: 0 4px 20px rgba(0, 0, 0, 0.08) !important;
 }
+
 body.light-mode #syncProgressTitle,
 body.light-mode #scanProgressTitle {
     color: #0f172a !important;
 }
+
 body.light-mode #syncProgressSubtitle,
 body.light-mode #scanProgressSubtitle {
     color: #475569 !important;
 }
-body.light-mode #syncProgressBarContainer > div:last-child,
-body.light-mode #scanProgressBarContainer > div:last-child {
+
+body.light-mode #syncProgressBarContainer>div:last-child,
+body.light-mode #scanProgressBarContainer>div:last-child {
     background: rgba(15, 23, 42, 0.1) !important;
 }
+
 body.light-mode #scanProgressBarContainer .btn-danger:not(:hover) {
     color: #dc2626 !important;
     background: rgba(239, 68, 68, 0.1) !important;
@@ -1579,13 +1592,15 @@ body.light-mode .tele-toggle-slider:before {
     border: 1.5px solid rgba(234, 179, 8, 0.35);
     border-radius: var(--radius-md);
     padding: 16px;
-    transition: all 0.2s ease;
+    transition: background-color 0.12s ease, border-color 0.12s ease;
 }
+
 .campaign-warmup-only-title {
     color: #fbbf24;
     font-size: 13.5px;
     font-weight: 700;
 }
+
 .campaign-warmup-only-badge {
     background: rgba(234, 179, 8, 0.18);
     color: #fbbf24;
@@ -1595,12 +1610,14 @@ body.light-mode .tele-toggle-slider:before {
     padding: 3px 8px;
     border-radius: 4px;
 }
+
 .campaign-warmup-only-info {
     background: rgba(234, 179, 8, 0.08);
     border-radius: 6px;
     padding: 9px 12px;
     border-left: 3px solid #eab308;
 }
+
 .campaign-warmup-only-text {
     color: #fde047;
     font-size: 11.5px;
@@ -1610,33 +1627,47 @@ body.light-mode .tele-toggle-slider:before {
 
 /* Light Mode High-Contrast Overrides */
 body.light-mode .campaign-warmup-only-card {
-    background: #fffbeb !important; /* amber-50 */
-    border: 1.5px solid #d97706 !important; /* amber-600 */
+    background: #fffbeb !important;
+    /* amber-50 */
+    border: 1.5px solid #d97706 !important;
+    /* amber-600 */
     box-shadow: 0 1px 4px rgba(217, 119, 6, 0.12) !important;
 }
+
 body.light-mode .campaign-warmup-only-title {
-    color: #92400e !important; /* amber-800, crystal clear dark amber */
+    color: #92400e !important;
+    /* amber-800, crystal clear dark amber */
 }
+
 body.light-mode .campaign-warmup-only-badge {
-    background: #fef3c7 !important; /* amber-100 */
-    color: #78350f !important; /* amber-900 */
+    background: #fef3c7 !important;
+    /* amber-100 */
+    color: #78350f !important;
+    /* amber-900 */
     border: 1px solid #b45309 !important;
 }
+
 body.light-mode .campaign-warmup-only-card small.form-hint {
-    color: #475569 !important; /* slate-600, sharp dark gray */
+    color: #475569 !important;
+    /* slate-600, sharp dark gray */
 }
+
 body.light-mode .campaign-warmup-only-options span {
     color: #1e293b !important;
 }
+
 body.light-mode .campaign-warmup-only-info {
-    background: #fef3c7 !important; /* amber-100 */
+    background: #fef3c7 !important;
+    /* amber-100 */
     border-left: 3px solid #b45309 !important;
     border-top: 1px solid #fde68a !important;
     border-right: 1px solid #fde68a !important;
     border-bottom: 1px solid #fde68a !important;
 }
+
 body.light-mode .campaign-warmup-only-text {
-    color: #78350f !important; /* amber-900, extremely high contrast > 8:1 */
+    color: #78350f !important;
+    /* amber-900, extremely high contrast > 8:1 */
     font-weight: 500;
 }
 
@@ -1742,7 +1773,7 @@ body.light-mode ::-webkit-scrollbar-thumb:hover {
     padding: 7px 12px;
     font-size: 13px;
     font-weight: 500;
-    transition: all 0.2s ease;
+    transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
 }
 
 .lang-selector-wrapper {
@@ -1797,7 +1828,7 @@ body.light-mode .app-version-badge {
     font-size: 12px;
     font-weight: 600;
     cursor: pointer;
-    transition: all 0.2s ease;
+    transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
 }
 
 .sidebar-license-btn:hover {
@@ -2872,13 +2903,15 @@ body.light-mode .tele-toggle-slider:before {
     border: 1.5px solid rgba(234, 179, 8, 0.35);
     border-radius: var(--radius-md);
     padding: 16px;
-    transition: all 0.2s ease;
+    transition: background-color 0.12s ease, border-color 0.12s ease;
 }
+
 .campaign-warmup-only-title {
     color: #fbbf24;
     font-size: 13.5px;
     font-weight: 700;
 }
+
 .campaign-warmup-only-badge {
     background: rgba(234, 179, 8, 0.18);
     color: #fbbf24;
@@ -2888,12 +2921,14 @@ body.light-mode .tele-toggle-slider:before {
     padding: 3px 8px;
     border-radius: 4px;
 }
+
 .campaign-warmup-only-info {
     background: rgba(234, 179, 8, 0.08);
     border-radius: 6px;
     padding: 9px 12px;
     border-left: 3px solid #eab308;
 }
+
 .campaign-warmup-only-text {
     color: #fde047;
     font-size: 11.5px;
@@ -2903,32 +2938,46 @@ body.light-mode .tele-toggle-slider:before {
 
 /* Light Mode High-Contrast Overrides */
 body.light-mode .campaign-warmup-only-card {
-    background: #fffbeb !important; /* amber-50 */
-    border: 1.5px solid #d97706 !important; /* amber-600 */
+    background: #fffbeb !important;
+    /* amber-50 */
+    border: 1.5px solid #d97706 !important;
+    /* amber-600 */
     box-shadow: 0 1px 4px rgba(217, 119, 6, 0.12) !important;
 }
+
 body.light-mode .campaign-warmup-only-title {
-    color: #92400e !important; /* amber-800, crystal clear dark amber */
+    color: #92400e !important;
+    /* amber-800, crystal clear dark amber */
 }
+
 body.light-mode .campaign-warmup-only-badge {
-    background: #fef3c7 !important; /* amber-100 */
-    color: #78350f !important; /* amber-900 */
+    background: #fef3c7 !important;
+    /* amber-100 */
+    color: #78350f !important;
+    /* amber-900 */
     border: 1px solid #b45309 !important;
 }
+
 body.light-mode .campaign-warmup-only-card small.form-hint {
-    color: #475569 !important; /* slate-600, sharp dark gray */
+    color: #475569 !important;
+    /* slate-600, sharp dark gray */
 }
+
 body.light-mode .campaign-warmup-only-options span {
     color: #1e293b !important;
 }
+
 body.light-mode .campaign-warmup-only-info {
-    background: #fef3c7 !important; /* amber-100 */
+    background: #fef3c7 !important;
+    /* amber-100 */
     border-left: 3px solid #b45309 !important;
     border-top: 1px solid #fde68a !important;
     border-right: 1px solid #fde68a !important;
     border-bottom: 1px solid #fde68a !important;
 }
+
 body.light-mode .campaign-warmup-only-text {
-    color: #78350f !important; /* amber-900, extremely high contrast > 8:1 */
+    color: #78350f !important;
+    /* amber-900, extremely high contrast > 8:1 */
     font-weight: 500;
 }

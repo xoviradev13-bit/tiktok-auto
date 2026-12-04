@@ -16,7 +16,7 @@ Hoạt động trên MỌI MÁY TÍNH có cài GPMLogin:
 3. Gọi TikTok API trực tiếp bằng requests HTTP (Passport API + Aweme Insight API):
    - Lấy username, screen_name, user_id
    - Lấy follower_count chính xác từ Aweme Insight API (/aweme/v2/data/insight/)
-   - Lấy 7-day video views
+   - Lấy 30-day video views (từ hôm nay lùi về 30 ngày trước)
    - Thời gian xử lý: ~0.3 - 0.8 giây/profile, 0MB RAM trình duyệt!
 """
 
@@ -316,9 +316,13 @@ def parse_video_item_to_dict(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     }
 
 
-def sum_video_views_last_7_days(videos: List[Dict[str, Any]], now: Optional[datetime] = None) -> int:
-    """Tính tổng views của các video đăng trong 7 ngày gần nhất (múi giờ GMT+7)."""
-    if not videos:
+def sum_video_views_last_n_days(
+    videos: List[Dict[str, Any]],
+    days: int = 30,
+    now: Optional[datetime] = None,
+) -> int:
+    """Tính tổng views của các video đăng trong `days` ngày gần nhất tính từ hiện tại (múi giờ GMT+7)."""
+    if not videos or days <= 0:
         return 0
     vn_tz = timezone(timedelta(hours=7))
     ref_now = now or datetime.now(vn_tz)
@@ -350,7 +354,7 @@ def sum_video_views_last_7_days(videos: List[Dict[str, Any]], now: Optional[date
             continue
 
         age_sec = (ref_now - dt_val).total_seconds()
-        if -300 <= age_sec <= 7 * 86400:
+        if -300 <= age_sec <= days * 86400:
             try:
                 total += int(v.get("views") if v.get("views") is not None else (v.get("views_count") or 0))
             except Exception:
@@ -358,7 +362,17 @@ def sum_video_views_last_7_days(videos: List[Dict[str, Any]], now: Optional[date
     return total
 
 
-def sum_studio_insight_period(history: Optional[List[Dict[str, Any]]], period_days: int = 7) -> int:
+def sum_video_views_last_30_days(videos: List[Dict[str, Any]], now: Optional[datetime] = None) -> int:
+    """Tính tổng views của các video đăng trong 30 ngày gần nhất (múi giờ GMT+7)."""
+    return sum_video_views_last_n_days(videos, days=30, now=now)
+
+
+def sum_video_views_last_7_days(videos: List[Dict[str, Any]], now: Optional[datetime] = None) -> int:
+    """Tính tổng views của các video đăng trong 7 ngày gần nhất (múi giờ GMT+7)."""
+    return sum_video_views_last_n_days(videos, days=7, now=now)
+
+
+def sum_studio_insight_period(history: Optional[List[Dict[str, Any]]], period_days: int = 30) -> int:
     """
     Tính tổng metric từ TikTok Studio insight history (cũ -> mới) chuẩn Untitled-8:
     - Cắt bỏ các ngày cuối có status == 2 (chưa chốt số liệu).
@@ -392,7 +406,7 @@ def fetch_tiktok_studio_videos(
     sess: requests.Session,
     username: Optional[str] = None,
     sec_uid: Optional[str] = None,
-    max_count: int = 30
+    max_count: int = 100
 ) -> List[Dict[str, Any]]:
     """
     Cào danh sách video gần nhất của kênh TikTok trực tiếp từ TikTok Studio (chuẩn Untitled-6).
@@ -493,6 +507,7 @@ def fetch_account_info_from_gpm(profile_id: str, storage_path_hint: Optional[str
         "channel_handle": str | None,
         "fb_page_id": str | None,
         "followers": int,
+        "views_30d": int,
         "views_7d": int,
         "source": "gpm_profile" | "no_profile" | "no_session" | "api_error",
         "message": str,
@@ -508,6 +523,7 @@ def fetch_account_info_from_gpm(profile_id: str, storage_path_hint: Optional[str
             "nickname": None,
             "user_id": None,
             "followers": 0,
+            "views_30d": 0,
             "views_7d": 0,
             "source": "no_profile",
             "message": f"Không tìm thấy file cookies cho profile GPM {profile_id} trên ổ đĩa."
@@ -523,6 +539,7 @@ def fetch_account_info_from_gpm(profile_id: str, storage_path_hint: Optional[str
             "nickname": None,
             "user_id": None,
             "followers": 0,
+            "views_30d": 0,
             "views_7d": 0,
             "source": "no_session",
             "message": f"Profile {profile_id} chưa có dữ liệu cookie."
@@ -542,6 +559,7 @@ def fetch_account_info_from_gpm(profile_id: str, storage_path_hint: Optional[str
         user_id: Optional[str] = None
         sec_uid: Optional[str] = None
         followers: int = 0
+        views_30d: int = 0
         views_7d: int = 0
         is_logged_in: bool = False
 
@@ -597,12 +615,12 @@ def fetch_account_info_from_gpm(profile_id: str, storage_path_hint: Optional[str
         except Exception:
             pass
 
-        # Bước 1.3: Aweme Insight API (chuẩn Untitled-8: request 14 ngày để trừ status=2 vẫn đủ 7 ngày đã chốt)
+        # Bước 1.3: Aweme Insight API (request 35 ngày để trừ status=2 vẫn đủ 30 ngày đã chốt tính từ hiện tại)
         got_vv_insight = False
         try:
             tz_offset = -25200  # GMT+7
             type_req = json.dumps([
-                {"insigh_type": "vv_history", "days": 14, "end_days": 1},
+                {"insigh_type": "vv_history", "days": 35, "end_days": 1},
                 {"insigh_type": "follower_num_history", "days": 14, "end_days": 1},
             ])
             r_aweme = sess.get(
@@ -620,8 +638,9 @@ def fetch_account_info_from_gpm(profile_id: str, storage_path_hint: Optional[str
                             followers = int(item["value"])
                             break
                 vv_hist = adata.get("vv_history")
-                if isinstance(vv_hist, list):
+                if isinstance(vv_hist, list) and len(vv_hist) > 0:
                     got_vv_insight = True
+                    views_30d = sum_studio_insight_period(vv_hist, 30)
                     views_7d = sum_studio_insight_period(vv_hist, 7)
         except Exception:
             pass
@@ -649,11 +668,12 @@ def fetch_account_info_from_gpm(profile_id: str, storage_path_hint: Optional[str
             except Exception as ve:
                 log_event("WARNING", f"[ZeroRAM] Lỗi cào video TikTok Studio cho {profile_id}: {ve}")
 
-            # Nếu Insight API không trả vv_history, tính views 7 ngày từ các video đăng trong 7 ngày gần nhất
+            # Nếu Insight API không trả vv_history, tính views 30 ngày từ các video đăng trong 30 ngày gần nhất
             if not got_vv_insight and videos:
+                views_30d = sum_video_views_last_30_days(videos)
                 views_7d = sum_video_views_last_7_days(videos)
 
-            log_event("INFO", f"✅ [GPMZeroRAM] {profile_id}: TikTok @{username} ({nickname}) - {followers:,} followers ({views_7d:,} views 7d, {len(videos)} videos cào được, Creator Program: {creator_program})")
+            log_event("INFO", f"✅ [GPMZeroRAM] {profile_id}: TikTok @{username} ({nickname}) - {followers:,} followers ({views_30d:,} views 30d, {len(videos)} videos cào được, Creator Program: {creator_program})")
             return {
                 "found": True,
                 "is_logged_in": True,
@@ -666,6 +686,7 @@ def fetch_account_info_from_gpm(profile_id: str, storage_path_hint: Optional[str
                 "channel_handle": "",
                 "fb_page_id": "",
                 "followers": followers,
+                "views_30d": views_30d,
                 "views_7d": views_7d,
                 "creator_program": creator_program,
                 "videos": videos,
@@ -733,6 +754,7 @@ def fetch_account_info_from_gpm(profile_id: str, storage_path_hint: Optional[str
             "sec_uid": "",
             "fb_page_id": "",
             "followers": 0,
+            "views_30d": 0,
             "views_7d": 0,
             "source": "gpm_profile",
             "message": f"OK: YouTube {display_name}"
@@ -760,6 +782,7 @@ def fetch_account_info_from_gpm(profile_id: str, storage_path_hint: Optional[str
             "tiktok_uid": "",
             "sec_uid": "",
             "followers": 0,
+            "views_30d": 0,
             "views_7d": 0,
             "source": "gpm_profile",
             "message": f"OK: Facebook UID {c_user}"
@@ -778,6 +801,7 @@ def fetch_account_info_from_gpm(profile_id: str, storage_path_hint: Optional[str
         "channel_handle": None,
         "fb_page_id": None,
         "followers": 0,
+        "views_30d": 0,
         "views_7d": 0,
         "source": "no_session",
         "message": f"Profile {profile_id} chưa đăng nhập tài khoản (TikTok, YouTube hoặc Facebook)."
@@ -877,6 +901,7 @@ def enumerate_youtube_channels(profile_id: str) -> list:
     existing_map = {}
 
     # 1. Tải ánh xạ kênh đã lưu trước đó trong DB để giữ lại metadata tùy chỉnh nếu có
+    conn = None
     try:
         conn = get_connection()
         cur = conn.cursor()
@@ -890,9 +915,11 @@ def enumerate_youtube_channels(profile_id: str) -> list:
                 "is_default": r["is_default"],
                 "followers_count": r["followers_count"] or 0
             }
-        conn.close()
     except Exception as e:
         log_event("WARNING", f"[GPMProfileReader] Lỗi đọc kênh YT từ DB cho {profile_id}: {e}")
+    finally:
+        if conn is not None:
+            conn.close()
 
     # 2. Quét trực tiếp TẤT CẢ sub-channels qua YouTube InnerTube API (accounts_list)
     sapisid = next((c.get("value") for c in all_cookies if isinstance(c, dict) and c.get("name") in ("SAPISID", "__Secure-3PAPISID", "__Secure-1PAPISID")), None)
@@ -1116,6 +1143,7 @@ def enumerate_facebook_pages(profile_id: str) -> list:
     existing_map = {}
 
     # 1. Kênh đã lưu trong DB trước đó
+    conn = None
     try:
         conn = get_connection()
         cur = conn.cursor()
@@ -1132,9 +1160,11 @@ def enumerate_facebook_pages(profile_id: str) -> list:
                 }
                 channels.append(ch_obj)
                 existing_map[cid] = ch_obj
-        conn.close()
     except Exception as e:
         log_event("WARNING", f"[GPMProfileReader] Lỗi đọc Facebook từ DB cho {profile_id}: {e}")
+    finally:
+        if conn is not None:
+            conn.close()
 
     # 2. Đọc cookies để lấy c_user và i_user
     fb_cookies = [c for c in all_cookies if isinstance(c, dict) and "facebook" in c.get("domain", "")]
@@ -1277,6 +1307,20 @@ def sync_profile_channels(profile_id: str) -> dict:
     fb_pages = enumerate_facebook_pages(profile_id)
 
     conn = get_connection()
+    try:
+        synced = _sync_profile_channels_with_conn(conn, profile_id, yt_channels, fb_pages)
+    finally:
+        conn.close()
+
+    log_event("INFO", f"[ProfileChannels] Đồng bộ {len(yt_channels)} kênh YouTube + {len(fb_pages)} trang Facebook cho profile {profile_id}")
+    try:
+        propagate_linked_profile_channels()
+    except Exception:
+        pass
+    return {"youtube": yt_channels, "facebook": fb_pages, "total": synced}
+
+
+def _sync_profile_channels_with_conn(conn, profile_id: str, yt_channels: list, fb_pages: list) -> int:
     cursor = conn.cursor()
 
     # Tự động dọn dẹp các kênh cũ khi đổi tài khoản hoặc khi xóa kênh trên YouTube / Facebook
@@ -1418,14 +1462,7 @@ def sync_profile_channels(profile_id: str) -> dict:
         cursor.execute("UPDATE gpm_profiles SET followers_count = ? WHERE gpm_id = ?", (def_row[0], profile_id))
 
     conn.commit()
-    conn.close()
-
-    log_event("INFO", f"[ProfileChannels] Đồng bộ {len(yt_channels)} kênh YouTube + {len(fb_pages)} trang Facebook cho profile {profile_id}")
-    try:
-        propagate_linked_profile_channels()
-    except Exception:
-        pass
-    return {"youtube": yt_channels, "facebook": fb_pages, "total": synced}
+    return synced
 
 
 def propagate_linked_profile_channels():
@@ -1434,9 +1471,9 @@ def propagate_linked_profile_channels():
     giữa các profile đăng nhập song song trên các trình duyệt khác nhau (GPMLogin & GenLogin).
     Đảm bảo cả 2 bên đều có đầy đủ các kênh con/fanpage để chọn và quản lý.
     """
-    from backend.database import get_connection, get_linked_profile_ids
+    from backend.database import db_session, get_linked_profile_ids
     try:
-        with get_connection() as conn:
+        with db_session(commit=True) as conn:
             cur = conn.cursor()
             cur.execute("SELECT id, gpm_id, browser_type, platform, name FROM gpm_profiles")
             all_profs = {r["id"]: dict(r) for r in cur.fetchall()}

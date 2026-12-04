@@ -18,8 +18,8 @@ class ContentDistributor:
 
     def get_global_min_interval(self, cursor=None) -> int:
         """Lấy cấu hình giãn cách tối thiểu toàn cục từ bảng settings, mặc định 60 phút"""
+        local_conn = None
         try:
-            local_conn = None
             if not cursor:
                 local_conn = get_connection()
                 cur = local_conn.cursor()
@@ -27,12 +27,13 @@ class ContentDistributor:
                 cur = cursor
             cur.execute("SELECT value FROM settings WHERE key IN ('min_account_cooldown_minutes', 'min_post_interval_minutes')")
             row = cur.fetchone()
-            if local_conn:
-                local_conn.close()
             if row and row[0]:
                 return max(15, int(row[0]))
         except Exception:
             pass
+        finally:
+            if local_conn is not None:
+                local_conn.close()
         return 60
 
     def can_account_post_today(self, gpm_id: str, max_daily: Optional[int] = None, cursor=None) -> bool:
@@ -41,50 +42,52 @@ class ContentDistributor:
         today_prefix = datetime.now().strftime("%Y-%m-%d")
 
         local_conn = None
-        if not cursor:
-            local_conn = get_connection()
-            cur = local_conn.cursor()
-        else:
-            cur = cursor
+        try:
+            if not cursor:
+                local_conn = get_connection()
+                cur = local_conn.cursor()
+            else:
+                cur = cursor
 
-        cur.execute("SELECT id FROM gpm_profiles WHERE gpm_id = ?", (gpm_id,))
-        p_row = cur.fetchone()
-        if not p_row:
-            if local_conn:
+            cur.execute("SELECT id FROM gpm_profiles WHERE gpm_id = ?", (gpm_id,))
+            p_row = cur.fetchone()
+            if not p_row:
+                return True
+
+            from backend.database import get_linked_profile_ids
+            linked_ids = get_linked_profile_ids(cur, p_row[0])
+            ph = ",".join("?" for _ in linked_ids)
+
+            cur.execute(f"""
+                SELECT COUNT(*) FROM upload_tasks ut
+                WHERE ut.gpm_profile_id IN ({ph}) AND ut.status = 'completed' AND ut.uploaded_at LIKE ?
+            """, (*linked_ids, f"{today_prefix}%"))
+            count = cur.fetchone()[0]
+            return count < limit
+        finally:
+            if local_conn is not None:
                 local_conn.close()
-            return True
-
-        from backend.database import get_linked_profile_ids
-        linked_ids = get_linked_profile_ids(cur, p_row[0])
-        ph = ",".join("?" for _ in linked_ids)
-
-        cur.execute(f"""
-            SELECT COUNT(*) FROM upload_tasks ut
-            WHERE ut.gpm_profile_id IN ({ph}) AND ut.status = 'completed' AND ut.uploaded_at LIKE ?
-        """, (*linked_ids, f"{today_prefix}%"))
-        count = cur.fetchone()[0]
-        if local_conn:
-            local_conn.close()
-
-        return count < limit
 
     def is_clip_already_assigned(self, video_id: int, part_number: int = 1, cursor=None) -> bool:
         """Kiểm tra clip này (theo part) đã từng được gán hoặc đăng bởi tài khoản nào chưa"""
         local_conn = None
-        if not cursor:
-            local_conn = get_connection()
-            cur = local_conn.cursor()
-        else:
-            cur = cursor
+        try:
+            if not cursor:
+                local_conn = get_connection()
+                cur = local_conn.cursor()
+            else:
+                cur = cursor
 
-        cur.execute("""
-            SELECT id FROM upload_tasks 
-            WHERE video_id = ? AND (part_number = ? OR (part_number IS NULL AND ? = 1))
-        """, (video_id, part_number, part_number))
-        row = cur.fetchone()
-        if local_conn:
-            local_conn.close()
-        return row is not None
+            cur.execute("""
+                SELECT id FROM upload_tasks 
+                WHERE video_id = ? AND (part_number = ? OR (part_number IS NULL AND ? = 1))
+                  AND status IN ('queued', 'processing', 'completed')
+            """, (video_id, part_number, part_number))
+            row = cur.fetchone()
+            return row is not None
+        finally:
+            if local_conn is not None:
+                local_conn.close()
 
     def format_account_persona_caption(
         self,
@@ -182,19 +185,48 @@ class ContentDistributor:
         3. Tính toán khung giờ đăng tiếp theo dựa trên post_schedule & random_delay_minutes
         4. Tạo task trong upload_tasks và ghi log chiến dịch
         """
-        conn = get_connection()
-        cursor = conn.cursor()
-
         if target_date_only is None:
             target_date_only = datetime.now().strftime("%Y-%m-%d")
 
         if campaign.get("auto_upload") == 0:
-            conn.close()
             log_campaign_event(campaign.get("id", 0), "INFO", "distribute", f"Chiến dịch #{campaign.get('id', 0)} tắt 'Tự động tải lên TikTok' -> Bỏ qua lập lịch đăng cho video #{video_id} (Part {part_number}).")
             return None
 
-        if self.is_clip_already_assigned(video_id, part_number=part_number, cursor=cursor):
+        conn = get_connection()
+        try:
+            return self._schedule_campaign_upload_with_conn(
+                conn,
+                video_id=video_id,
+                campaign=campaign,
+                title=title,
+                tags=tags,
+                video_path=video_path,
+                part_number=part_number,
+                force_profile_id=force_profile_id,
+                variant_tag=variant_tag,
+                hook_copy=hook_copy,
+                target_date_only=target_date_only,
+            )
+        finally:
             conn.close()
+
+    def _schedule_campaign_upload_with_conn(
+        self,
+        conn,
+        video_id: int,
+        campaign: Dict[str, Any],
+        title: str,
+        tags: str,
+        video_path: Optional[str] = None,
+        part_number: int = 1,
+        force_profile_id: Optional[int] = None,
+        variant_tag: str = "",
+        hook_copy: str = "",
+        target_date_only: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        cursor = conn.cursor()
+
+        if self.is_clip_already_assigned(video_id, part_number=part_number, cursor=cursor):
             return None
 
         # 1. Lấy danh sách GPM profiles của chiến dịch
@@ -219,7 +251,6 @@ class ContentDistributor:
                 pass
 
         if not clean_gpm_ids:
-            conn.close()
             log_campaign_event(campaign.get("id", 0), "WARNING", "distribute", f"Chiến dịch không có profile GPMLogin nào để phân phối video #{video_id} (Part {part_number}).")
             return None
 
@@ -232,7 +263,6 @@ class ContentDistributor:
             profiles.extend([dict(r) for r in cursor.fetchall()])
 
         if not profiles:
-            conn.close()
             return None
 
         # [Dedup Guard] Khử trùng lặp profiles cùng kênh MXH giữa các trình duyệt (GPMLogin & GenLogin)
@@ -280,7 +310,9 @@ class ContentDistributor:
                 ph = ",".join("?" for _ in linked)
                 cursor.execute(f"""
                     SELECT COUNT(*) FROM upload_tasks
-                    WHERE gpm_profile_id IN ({ph}) AND (uploaded_at LIKE ? OR scheduled_time LIKE ?)
+                    WHERE gpm_profile_id IN ({ph})
+                      AND status IN ('queued', 'processing', 'completed')
+                      AND (uploaded_at LIKE ? OR scheduled_time LIKE ?)
                 """, (*linked, f"{today_prefix}%", f"{today_prefix}%"))
                 counts_map[p["id"]] = cursor.fetchone()[0]
 
@@ -324,7 +356,6 @@ class ContentDistributor:
                     chosen_profile = candidate_eval[0][3]
                 elif target_date_only:
                     # Toàn bộ profile đã lấp đầy ngày target_date_only
-                    conn.close()
                     return None
             elif mode == "single_best":
                 # Chế độ "Ưu Tiên Nick Điểm Uy Tín Cao Nhất":
@@ -396,7 +427,6 @@ class ContentDistributor:
 
         if not chosen_profile:
             if target_date_only:
-                conn.close()
                 return None
             # Nếu tất cả đã chạm giới hạn hôm nay, gán cho profile có ít task trong hàng đợi nhất để gối đầu sang ngày mai
             scored_queue = sorted([(queue_map.get(p["id"], 0), p) for p in profiles], key=lambda x: x[0])
@@ -433,7 +463,6 @@ class ContentDistributor:
             target_date_only=target_date_only
         )
         if not scheduled_time:
-            conn.close()
             return None
 
         # Áp dụng Gap 2: Account Persona Styling & Hashtag Permutation
@@ -461,7 +490,6 @@ class ContentDistributor:
             (f"[Chiến dịch #{cid}] {log_msg}",)
         )
         conn.commit()
-        conn.close()
 
         # Ghi song song log file
         try:
@@ -479,25 +507,31 @@ class ContentDistributor:
         }
 
     def _get_effective_schedule_params(self, campaign: Dict[str, Any], profile_id: int, cursor=None):
-        """Trả về (schedule_str, daily_limit, min_interval) hiệu lực cho profile theo giai đoạn Warm-up."""
-        from backend.modules.account_warmup import account_warmup
-        growth_info = account_warmup.get_profile_growth_stage(profile_id)
+        """Trả về (schedule_str, daily_limit, min_interval) hiệu lực cho profile.
+        Luôn tôn trọng `campaign.daily_limit` và `post_schedule` do người dùng cấu hình (kể cả khi bật warmup_mode);
+        chế độ warm-up chỉ cung cấp khung giờ/mức mặc định nếu chiến dịch chưa cấu hình và kích hoạt lướt feed làm ấm khi đăng.
+        """
         is_warmup_mode = campaign.get("warmup_mode") == 1 or campaign.get("auto_pacing")
         user_schedule = (campaign.get("post_schedule") or "").strip()
+        raw_daily_limit = campaign.get("daily_limit")
+        has_explicit_limit = raw_daily_limit is not None and int(raw_daily_limit) > 0
 
-        if is_warmup_mode and growth_info["stage"] == "warmup":
-            schedule_str = user_schedule if user_schedule else "11:30, 19:30"
-            daily_limit = min(campaign.get("daily_limit") or 2, 2)
-            min_interval = 240
-        elif is_warmup_mode and growth_info["stage"] == "acceleration":
-            schedule_str = user_schedule if user_schedule else "07:00, 11:45, 17:30, 20:30"
-            daily_limit = min(campaign.get("daily_limit") or 4, 4)
-            min_interval = 120
-        else:
-            schedule_str = user_schedule if user_schedule else "07:00, 11:45, 17:30, 20:30"
-            daily_limit = campaign.get("daily_limit") or self.default_daily_limit
-            camp_min = campaign.get("min_post_interval_minutes")
-            min_interval = int(camp_min) if (camp_min and int(camp_min) > 0) else self.get_global_min_interval(cursor=cursor)
+        fallback_schedule = "07:00, 11:45, 17:30, 20:30"
+        fallback_limit = self.default_daily_limit
+
+        if is_warmup_mode:
+            from backend.modules.account_warmup import account_warmup
+            growth_info = account_warmup.get_profile_growth_stage(profile_id)
+            if growth_info["stage"] == "warmup":
+                fallback_schedule = "11:30, 19:30"
+                fallback_limit = 2
+            elif growth_info["stage"] == "acceleration":
+                fallback_limit = 4
+
+        schedule_str = user_schedule if user_schedule else fallback_schedule
+        daily_limit = int(raw_daily_limit) if has_explicit_limit else fallback_limit
+        camp_min = campaign.get("min_post_interval_minutes")
+        min_interval = int(camp_min) if (camp_min and int(camp_min) > 0) else self.get_global_min_interval(cursor=cursor)
 
         return schedule_str, daily_limit, min_interval
 
@@ -518,6 +552,8 @@ class ContentDistributor:
         Đảm bảo TUYỆT ĐỐI không bao giờ đăng quá gần nhau trên cùng 1 tài khoản (giãn cách tối thiểu min_interval_minutes, mặc định 60 phút).
         Đồng thời nếu có earliest_allowed_time (từ Part trước), slot bắt buộc phải >= earliest_allowed_time.
         Kiểm tra cả các video đang chờ duyệt/xử lý và các video đã đăng thành công trong 48 giờ qua.
+        Với mỗi khung giờ, dò ngẫu nhiên toàn bộ dải [slot - delay, slot + delay] để không bỏ sót tài khoản
+        khi một mốc random trùng vào khoảng giãn cách warm-up hoặc min_interval.
         """
         if isinstance(schedule_str, list):
             slots = [str(s).strip() for s in schedule_str if str(s).strip()]
@@ -525,36 +561,28 @@ class ContentDistributor:
             slots = [s.strip() for s in schedule_str.split(",") if s.strip()]
         else:
             slots = []
+
+        parsed_slots: List[Tuple[int, int]] = []
+        for s in slots:
+            try:
+                parts = s.split(":")
+                sh, sm = int(parts[0]), int(parts[1])
+                if 0 <= sh <= 23 and 0 <= sm <= 59:
+                    parsed_slots.append((sh, sm))
+            except Exception:
+                pass
+        parsed_slots = sorted(set(parsed_slots))
+
         now = datetime.now()
-        candidates = []
         if min_interval_minutes is None:
             min_interval_minutes = self.get_global_min_interval(cursor=cursor)
         min_interval_seconds = max(15, min_interval_minutes) * 60
+        delay_mins = abs(int(random_delay_minutes or 0))
 
         # Mốc thời gian hợp lệ tối thiểu (ít nhất 10 phút sau hiện tại, và sau Part trước nếu có)
         min_valid_threshold = now + timedelta(minutes=10)
         if earliest_allowed_time and earliest_allowed_time > min_valid_threshold:
             min_valid_threshold = earliest_allowed_time
-
-        # Tạo candidate slots cho 30 ngày liên tiếp để luôn có đủ slot an toàn (gối đầu liên tục)
-        for day_offset in range(30):
-            base_date = now + timedelta(days=day_offset)
-            for s in slots:
-                try:
-                    parts = s.split(":")
-                    sh, sm = int(parts[0]), int(parts[1])
-                    t_slot = base_date.replace(hour=sh, minute=sm, second=0, microsecond=0)
-                    # Thêm độ trễ jitter ngẫu nhiên
-                    jitter = random.randint(-abs(random_delay_minutes), abs(random_delay_minutes))
-                    t_slot_jittered = t_slot + timedelta(minutes=jitter)
-
-                    # Phải sau mốc hợp lệ tối thiểu (giữ nguyên mọi khung giờ do người dùng tự cài đặt, kể cả 01:00)
-                    if t_slot_jittered >= min_valid_threshold:
-                        candidates.append(t_slot_jittered)
-                except Exception:
-                    pass
-
-        candidates.sort()
 
         # Kiểm tra lịch sử và lịch trình của profile để tránh trùng hoặc quá gần giờ đăng
         existing_times = []
@@ -628,11 +656,8 @@ class ContentDistributor:
         # Duyệt từng ngày một (Hôm nay -> Ngày mai -> Ngày mốt...)
         # Đảm bảo nguyên tắc TUYỆT ĐỐI: Lấp đầy hôm nay cho tất cả các nick trước, khi hôm nay kín mới gối sang ngày mai
         for day_offset in range(30):
-            day_candidates = [c for c in candidates if (c.date() - now.date()).days == day_offset]
-            if not day_candidates:
-                continue
-
-            cand_date_str = day_candidates[0].strftime("%Y-%m-%d")
+            base_date = now + timedelta(days=day_offset)
+            cand_date_str = base_date.strftime("%Y-%m-%d")
             if target_date_only and cand_date_str != target_date_only:
                 continue
 
@@ -640,19 +665,39 @@ class ContentDistributor:
             if daily_limit and day_count >= daily_limit:
                 continue
 
+            # Tạo danh sách ứng viên theo từng slot trong ngày; trong mỗi slot, xáo trộn toàn bộ phút [slot - d .. slot + d]
+            slot_candidate_groups: List[List[datetime]] = []
+            for sh, sm in parsed_slots:
+                t_slot = base_date.replace(hour=sh, minute=sm, second=0, microsecond=0)
+                offsets = list(range(-delay_mins, delay_mins + 1))
+                if len(offsets) > 1:
+                    random.shuffle(offsets)
+                group_cands = []
+                for j in offsets:
+                    cand = t_slot + timedelta(minutes=j)
+                    if cand.strftime("%Y-%m-%d") == cand_date_str and cand >= min_valid_threshold:
+                        group_cands.append(cand)
+                if group_cands:
+                    slot_candidate_groups.append(group_cands)
+
+            if not slot_candidate_groups:
+                continue
+
             # Bước 1: Tìm slot trên ngày này vừa an toàn tài khoản vừa giãn cách farm (tránh mở trình duyệt cùng phút)
-            for cand in day_candidates:
-                account_safe = not any(abs((cand - ext).total_seconds()) < min_interval_seconds for ext in existing_times)
-                farm_safe = not enforce_farm_stagger or not any(abs((cand - fext).total_seconds()) < min_farm_stagger_seconds for fext in farm_scheduled_times)
-                if account_safe and farm_safe:
-                    return cand.strftime("%Y-%m-%d %H:%M:%S")
+            for group_cands in slot_candidate_groups:
+                for cand in group_cands:
+                    account_safe = not any(abs((cand - ext).total_seconds()) < min_interval_seconds for ext in existing_times)
+                    farm_safe = not enforce_farm_stagger or not any(abs((cand - fext).total_seconds()) < min_farm_stagger_seconds for fext in farm_scheduled_times)
+                    if account_safe and farm_safe:
+                        return cand.strftime("%Y-%m-%d %H:%M:%S")
 
             # Bước 2: Nếu ngày này nick chưa đủ daily_limit nhưng farm đông:
             # Ưu tiên LẤP ĐẦY NGÀY NÀY (thỏa mãn giãn cách tài khoản) thay vì bị đẩy sang ngày mai
-            for cand in day_candidates:
-                account_safe = not any(abs((cand - ext).total_seconds()) < min_interval_seconds for ext in existing_times)
-                if account_safe:
-                    return cand.strftime("%Y-%m-%d %H:%M:%S")
+            for group_cands in slot_candidate_groups:
+                for cand in group_cands:
+                    account_safe = not any(abs((cand - ext).total_seconds()) < min_interval_seconds for ext in existing_times)
+                    if account_safe:
+                        return cand.strftime("%Y-%m-%d %H:%M:%S")
 
         # Nếu chỉ định target_date_only mà ngày đó đã đầy/hết slot hợp lệ:
         if target_date_only:
@@ -791,6 +836,9 @@ class ContentDistributor:
                 # Kiểm tra file thực tế trên đĩa
                 if not r_path or not os.path.exists(r_path):
                     missing_file_ids.append(vid_id)
+                    continue
+
+                if self.is_clip_already_assigned(vid_id, part_number=1):
                     continue
 
                 # Lên lịch phân phối cho video thành phẩm (CHỈ lấp đầy ngày target_date)

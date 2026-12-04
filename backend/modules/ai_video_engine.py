@@ -27,8 +27,9 @@ from backend.modules.ai_addon.llm_curator import llm_curator
 from backend.modules.ai_addon.whisper_transcriber import whisper_transcriber
 from backend.modules.ai_addon.ass_subtitle import ass_subtitle_generator
 
-# Concurrency Limiter: Ngăn chặn quá tải CPU/RAM khi xử lý hàng ngàn video đồng thời
-RENDER_SEMAPHORE = threading.BoundedSemaphore(value=4)
+# NVENC session limit on consumer GPUs is small. More than 2 encodes at once,
+# together with WebView2 and antidetect browsers, trips the GPU timeout and blacks out the desktop.
+RENDER_SEMAPHORE = threading.BoundedSemaphore(value=2)
 # Khóa xử lý tuần tự đơn luồng bắt buộc cho Gói Cá Nhân Pro (Single-thread sequential processing)
 _PERSONAL_TIER_RENDER_LOCK = threading.Lock()
 
@@ -283,6 +284,7 @@ class AIVideoEngine:
 
         # Tra cứu thông tin kênh, tiêu đề và cấu hình BGM từ database nếu thiếu
         if not channel_name or not video_title or not output_dir or bgm_folder is None:
+            conn = None
             try:
                 conn = get_connection()
                 cursor = conn.cursor()
@@ -294,7 +296,6 @@ class AIVideoEngine:
                     WHERE v.yt_video_id = ?
                 ''', (video_id,))
                 row = cursor.fetchone()
-                conn.close()
                 if row:
                     if not video_title:
                         video_title = row["title"] or ""
@@ -308,6 +309,9 @@ class AIVideoEngine:
                         bgm_volume = float(row["bgm_volume"])
             except Exception:
                 pass
+            finally:
+                if conn is not None:
+                    conn.close()
 
         safe_channel = sanitize_filename(channel_name, max_length=25)
         safe_title = sanitize_filename(video_title, max_length=35)
@@ -584,13 +588,15 @@ class AIVideoEngine:
 
                 # Cập nhật đường dẫn rendered vào DB
                 conn = get_connection()
-                cursor = conn.cursor()
-                cursor.execute(
-                    "UPDATE videos SET rendered_path = ?, status = 'rendered', error_message = NULL WHERE yt_video_id = ?",
-                    (output_file, video_id)
-                )
-                conn.commit()
-                conn.close()
+                try:
+                    cursor = conn.cursor()
+                    cursor.execute(
+                        "UPDATE videos SET rendered_path = ?, status = 'rendered', error_message = NULL WHERE yt_video_id = ?",
+                        (output_file, video_id)
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
 
                 return output_file
             else:
@@ -610,6 +616,7 @@ class AIVideoEngine:
                 logger.error(f"Lỗi render video {video_id}: {classified_msg}\nFFmpeg Stderr:\n{stderr_text[-1200:]}")
                 log_event("ERROR", f"Lỗi render video {video_id}: {classified_msg}", details=stderr_text[-600:])
 
+                conn = None
                 try:
                     conn = get_connection()
                     cursor = conn.cursor()
@@ -618,13 +625,16 @@ class AIVideoEngine:
                         (classified_msg, video_id)
                     )
                     conn.commit()
-                    conn.close()
                 except Exception:
                     pass
+                finally:
+                    if conn is not None:
+                        conn.close()
 
         except Exception as e:
             logger.exception(f"Ngoại lệ khi render video {video_id}: {e}")
             log_event("ERROR", f"Ngoại lệ khi render video {video_id}: {str(e)}")
+            conn = None
             try:
                 conn = get_connection()
                 cursor = conn.cursor()
@@ -633,9 +643,11 @@ class AIVideoEngine:
                     (f"Lỗi hệ thống render: {str(e)}", video_id)
                 )
                 conn.commit()
-                conn.close()
             except Exception:
                 pass
+            finally:
+                if conn is not None:
+                    conn.close()
         finally:
             # Dọn dẹp file .ass tạm thời
             if sub_ass_path and os.path.exists(sub_ass_path):
@@ -702,6 +714,7 @@ class AIVideoEngine:
         if is_short_form:
             if not force_edit:
                 log_event("INFO", f"Video {video_id} là Short-form ({total_duration:.1f}s <= 180s) -> Giữ nguyên video gốc toàn bộ, không cần AI cắt ghép hay biên tập.")
+                conn = None
                 try:
                     conn = get_connection()
                     cursor = conn.cursor()
@@ -711,9 +724,11 @@ class AIVideoEngine:
                         WHERE yt_video_id = ?
                     """, (input_file, video_id))
                     conn.commit()
-                    conn.close()
                 except Exception as e:
                     log_event("WARNING", f"Lỗi cập nhật DB cho Short-form: {e}")
+                finally:
+                    if conn is not None:
+                        conn.close()
                 return [input_file]
 
             # Người dùng chủ động yêu cầu biên tập trong Studio: áp dụng đầy đủ công thức biên tập lên video Short
@@ -1050,6 +1065,7 @@ class AIVideoEngine:
                 clean_ch = re.sub(r'[^a-zA-Z0-9_]', '', channel_name or '')
                 default_tags = f"#{clean_ch} #shorts #viral" if clean_ch else "#shorts #viral"
 
+                conn = None
                 try:
                     conn = get_connection()
                     cursor = conn.cursor()
@@ -1059,9 +1075,11 @@ class AIVideoEngine:
                         WHERE yt_video_id = ?
                     """, (video_title, default_tags, input_file, video_id))
                     conn.commit()
-                    conn.close()
                 except Exception as e:
                     log_event("WARNING", f"Lỗi cập nhật DB cho Short-form: {e}")
+                finally:
+                    if conn is not None:
+                        conn.close()
 
                 return {
                     "status": "success",
@@ -1372,6 +1390,7 @@ class AIVideoEngine:
 
         # Cập nhật thông tin AI Copy vào Database
         if rendered_file:
+            conn = None
             try:
                 conn = get_connection()
                 cursor = conn.cursor()
@@ -1381,9 +1400,11 @@ class AIVideoEngine:
                     WHERE yt_video_id = ?
                 """, (hook_3s, viral_title, f"{hashtags}\n\n{description}", rendered_file, video_id))
                 conn.commit()
-                conn.close()
             except Exception as e:
                 log_event("WARNING", f"Lỗi cập nhật AI copy vào DB: {e}")
+            finally:
+                if conn is not None:
+                    conn.close()
 
         return {
             "status": "success" if rendered_file else "failed",

@@ -25,11 +25,16 @@ let isBrowsingFolderDirect = false;
 async function browseDirectDownloadFolder() {
     if (isBrowsingFolderDirect) return;
     isBrowsingFolderDirect = true;
+    const input = document.getElementById('inputDirectDownloadDir');
+    const initialDir = (input && input.value ? input.value : '').trim();
     try {
-        const res = await fetch('/api/utils/browse-folder', { method: 'POST' });
+        const res = await fetch('/api/utils/browse-folder', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ initial_dir: initialDir || null }),
+        });
         const data = await res.json();
         if (data.status === 'success' && data.path) {
-            const input = document.getElementById('inputDirectDownloadDir');
             if (input) input.value = data.path;
             await saveDirectDownloadDirFromInput(data.path);
         } else if (data.status === 'busy') {

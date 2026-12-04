@@ -336,31 +336,31 @@ CRITICAL RULES:
     def execute_pin_comment_task(self, task_id: int) -> Dict[str, Any]:
         """Thực thi tác vụ đăng comment mồi và Ghim lên đầu video"""
         conn = get_connection()
-        cursor = conn.cursor()
-        cursor.execute("""
-            SELECT et.*, gp.gpm_id, gp.tiktok_username, gp.name as profile_name,
-                   ut.title, ut.variant_tag, ut.hook_copy, ut.post_url as ut_post_url
-            FROM engagement_tasks et
-            JOIN gpm_profiles gp ON et.gpm_profile_id = gp.id
-            LEFT JOIN upload_tasks ut ON et.upload_task_id = ut.id
-            WHERE et.id = ?
-        """, (task_id,))
-        task = cursor.fetchone()
-        if not task:
-            conn.close()
-            return {"success": False, "message": f"Không tìm thấy engagement task #{task_id}"}
-        task = dict(task)
+        try:
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT et.*, gp.gpm_id, gp.tiktok_username, gp.name as profile_name,
+                       ut.title, ut.variant_tag, ut.hook_copy, ut.post_url as ut_post_url
+                FROM engagement_tasks et
+                JOIN gpm_profiles gp ON et.gpm_profile_id = gp.id
+                LEFT JOIN upload_tasks ut ON et.upload_task_id = ut.id
+                WHERE et.id = ?
+            """, (task_id,))
+            task = cursor.fetchone()
+            if not task:
+                return {"success": False, "message": f"Không tìm thấy engagement task #{task_id}"}
+            task = dict(task)
 
-        gpm_id = task["gpm_id"]
-        if is_profile_busy(gpm_id):
-            conn.close()
-            return {"success": False, "busy": True, "message": f"Profile {task['profile_name']} đang bận"}
+            gpm_id = task["gpm_id"]
+            if is_profile_busy(gpm_id):
+                return {"success": False, "busy": True, "message": f"Profile {task['profile_name']} đang bận"}
 
-        set_profile_busy(gpm_id, True)
-        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        cursor.execute("UPDATE engagement_tasks SET status = 'processing' WHERE id = ?", (task_id,))
-        conn.commit()
-        conn.close()
+            set_profile_busy(gpm_id, True)
+            now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            cursor.execute("UPDATE engagement_tasks SET status = 'processing' WHERE id = ?", (task_id,))
+            conn.commit()
+        finally:
+            conn.close()
 
         result = {"success": False, "message": ""}
         try:
@@ -414,11 +414,13 @@ CRITICAL RULES:
                     post_url = self.resolve_latest_post_url(page, task["tiktok_username"] or "")
                     if post_url:
                         conn = get_connection()
-                        conn.execute("UPDATE engagement_tasks SET post_url = ? WHERE id = ?", (post_url, task_id))
-                        if task["upload_task_id"]:
-                            conn.execute("UPDATE upload_tasks SET post_url = ? WHERE id = ?", (post_url, task["upload_task_id"]))
-                        conn.commit()
-                        conn.close()
+                        try:
+                            conn.execute("UPDATE engagement_tasks SET post_url = ? WHERE id = ?", (post_url, task_id))
+                            if task["upload_task_id"]:
+                                conn.execute("UPDATE upload_tasks SET post_url = ? WHERE id = ?", (post_url, task["upload_task_id"]))
+                            conn.commit()
+                        finally:
+                            conn.close()
 
                 if not post_url:
                     raise RuntimeError("Không xác định được đường dẫn video để ghim comment")
@@ -523,16 +525,18 @@ CRITICAL RULES:
                 payload_data["posted_at"] = now_str
 
                 conn = get_connection()
-                conn.execute("""
-                    UPDATE engagement_tasks 
-                    SET status = 'completed', 
-                        executed_at = ?, 
-                        payload = ?,
-                        error_message = NULL
-                    WHERE id = ?
-                """, (now_str, json.dumps(payload_data, ensure_ascii=False), task_id))
-                conn.commit()
-                conn.close()
+                try:
+                    conn.execute("""
+                        UPDATE engagement_tasks 
+                        SET status = 'completed', 
+                            executed_at = ?, 
+                            payload = ?,
+                            error_message = NULL
+                        WHERE id = ?
+                    """, (now_str, json.dumps(payload_data, ensure_ascii=False), task_id))
+                    conn.commit()
+                finally:
+                    conn.close()
 
                 result = {
                     "success": True,
@@ -547,9 +551,11 @@ CRITICAL RULES:
             logger.exception(f"Lỗi thực thi pin_comment task #{task_id}: {err_msg}")
             log_event("ERROR", f"❌ Lỗi ghim comment Task #{task_id}: {err_msg}")
             conn = get_connection()
-            conn.execute("UPDATE engagement_tasks SET status = 'failed', error_message = ? WHERE id = ?", (err_msg, task_id))
-            conn.commit()
-            conn.close()
+            try:
+                conn.execute("UPDATE engagement_tasks SET status = 'failed', error_message = ? WHERE id = ?", (err_msg, task_id))
+                conn.commit()
+            finally:
+                conn.close()
             result = {"success": False, "message": err_msg}
 
         finally:
@@ -561,31 +567,31 @@ CRITICAL RULES:
     def execute_reply_comments_task(self, task_id: int) -> Dict[str, Any]:
         """Thực thi tác vụ quét bình luận khán giả ở phút 20 và AI tự động trả lời qua TikTok Studio"""
         conn = get_connection()
-        cursor = conn.cursor()
-        cursor.execute("""
-            SELECT et.*, gp.gpm_id, gp.tiktok_username, gp.tiktok_nickname, gp.name as profile_name,
-                   ut.title, ut.variant_tag, ut.post_url as ut_post_url
-            FROM engagement_tasks et
-            JOIN gpm_profiles gp ON et.gpm_profile_id = gp.id
-            LEFT JOIN upload_tasks ut ON et.upload_task_id = ut.id
-            WHERE et.id = ?
-        """, (task_id,))
-        task = cursor.fetchone()
-        if not task:
-            conn.close()
-            return {"success": False, "message": f"Không tìm thấy engagement task #{task_id}"}
-        task = dict(task)
+        try:
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT et.*, gp.gpm_id, gp.tiktok_username, gp.tiktok_nickname, gp.name as profile_name,
+                       ut.title, ut.variant_tag, ut.post_url as ut_post_url
+                FROM engagement_tasks et
+                JOIN gpm_profiles gp ON et.gpm_profile_id = gp.id
+                LEFT JOIN upload_tasks ut ON et.upload_task_id = ut.id
+                WHERE et.id = ?
+            """, (task_id,))
+            task = cursor.fetchone()
+            if not task:
+                return {"success": False, "message": f"Không tìm thấy engagement task #{task_id}"}
+            task = dict(task)
 
-        gpm_id = task["gpm_id"]
-        if is_profile_busy(gpm_id):
-            conn.close()
-            return {"success": False, "busy": True, "message": f"Profile {task['profile_name']} đang bận"}
+            gpm_id = task["gpm_id"]
+            if is_profile_busy(gpm_id):
+                return {"success": False, "busy": True, "message": f"Profile {task['profile_name']} đang bận"}
 
-        set_profile_busy(gpm_id, True)
-        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        cursor.execute("UPDATE engagement_tasks SET status = 'processing' WHERE id = ?", (task_id,))
-        conn.commit()
-        conn.close()
+            set_profile_busy(gpm_id, True)
+            now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            cursor.execute("UPDATE engagement_tasks SET status = 'processing' WHERE id = ?", (task_id,))
+            conn.commit()
+        finally:
+            conn.close()
 
         result = {"success": False, "message": ""}
         try:
@@ -686,11 +692,13 @@ CRITICAL RULES:
                 already_replied_texts = set()
                 try:
                     c_hist = get_connection()
-                    past_tasks = c_hist.execute("""
-                        SELECT payload FROM engagement_tasks 
-                        WHERE gpm_profile_id = ? AND task_type = 'reply_comments' AND status = 'completed'
-                    """, (task["gpm_profile_id"],)).fetchall()
-                    c_hist.close()
+                    try:
+                        past_tasks = c_hist.execute("""
+                            SELECT payload FROM engagement_tasks 
+                            WHERE gpm_profile_id = ? AND task_type = 'reply_comments' AND status = 'completed'
+                        """, (task["gpm_profile_id"],)).fetchall()
+                    finally:
+                        c_hist.close()
                     for pt in past_tasks:
                         if pt["payload"]:
                             p_data = json.loads(pt["payload"])
@@ -733,16 +741,18 @@ CRITICAL RULES:
                 if not candidate_comments:
                     log_event("INFO", f"ℹ️ [STUDIO AUTO-REPLY] Không có bình luận mới từ khán giả cần trả lời trên @{task['tiktok_username']}.")
                     conn = get_connection()
-                    conn.execute("""
-                        UPDATE engagement_tasks 
-                        SET status = 'completed', 
-                            executed_at = ?, 
-                            payload = ?,
-                            error_message = NULL
-                        WHERE id = ?
-                    """, (now_str, json.dumps({"replies": [], "note": "Chưa có bình luận khán giả mới trong Studio"}, ensure_ascii=False), task_id))
-                    conn.commit()
-                    conn.close()
+                    try:
+                        conn.execute("""
+                            UPDATE engagement_tasks 
+                            SET status = 'completed', 
+                                executed_at = ?, 
+                                payload = ?,
+                                error_message = NULL
+                            WHERE id = ?
+                        """, (now_str, json.dumps({"replies": [], "note": "Chưa có bình luận khán giả mới trong Studio"}, ensure_ascii=False), task_id))
+                        conn.commit()
+                    finally:
+                        conn.close()
                     result = {"success": True, "replies_count": 0, "message": "Không có bình luận cần trả lời"}
                     return result
 
@@ -808,16 +818,18 @@ CRITICAL RULES:
                     pass
 
                 conn = get_connection()
-                conn.execute("""
-                    UPDATE engagement_tasks 
-                    SET status = 'completed', 
-                        executed_at = ?, 
-                        payload = ?,
-                        error_message = NULL
-                    WHERE id = ?
-                """, (now_str, json.dumps({"replies": sent_replies}, ensure_ascii=False), task_id))
-                conn.commit()
-                conn.close()
+                try:
+                    conn.execute("""
+                        UPDATE engagement_tasks 
+                        SET status = 'completed', 
+                            executed_at = ?, 
+                            payload = ?,
+                            error_message = NULL
+                        WHERE id = ?
+                    """, (now_str, json.dumps({"replies": sent_replies}, ensure_ascii=False), task_id))
+                    conn.commit()
+                finally:
+                    conn.close()
 
                 result = {
                     "success": True,
@@ -832,9 +844,11 @@ CRITICAL RULES:
             logger.exception(f"Lỗi thực thi Studio reply_comments task #{task_id}: {err_msg}")
             log_event("ERROR", f"❌ Lỗi trả lời Studio Task #{task_id}: {err_msg}")
             conn = get_connection()
-            conn.execute("UPDATE engagement_tasks SET status = 'failed', error_message = ? WHERE id = ?", (err_msg, task_id))
-            conn.commit()
-            conn.close()
+            try:
+                conn.execute("UPDATE engagement_tasks SET status = 'failed', error_message = ? WHERE id = ?", (err_msg, task_id))
+                conn.commit()
+            finally:
+                conn.close()
             result = {"success": False, "message": err_msg}
 
         finally:

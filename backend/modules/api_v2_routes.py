@@ -116,18 +116,21 @@ def get_direct_download_dir() -> Path:
     """Lấy thư mục tải về cho Direct Links từ Cài đặt hoặc mặc định data/downloads/Direct Links"""
     from backend.config import DOWNLOADS_DIR
     from backend.database import get_connection
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
         cursor.execute("SELECT value FROM settings WHERE key = 'direct_download_dir'")
         row = cursor.fetchone()
-        conn.close()
         if row and row[0] and row[0].strip():
             p = Path(row[0].strip())
             p.mkdir(parents=True, exist_ok=True)
             return p
     except Exception:
         pass
+    finally:
+        if conn is not None:
+            conn.close()
     p = DOWNLOADS_DIR / "Direct Links"
     p.mkdir(parents=True, exist_ok=True)
     return p
@@ -144,16 +147,19 @@ def get_downloader_settings():
     from backend.config import DOWNLOADS_DIR
     from backend.database import get_connection
     current_dir = ""
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
         cursor.execute("SELECT value FROM settings WHERE key = 'direct_download_dir'")
         row = cursor.fetchone()
-        conn.close()
         if row and row[0]:
             current_dir = row[0].strip()
     except Exception:
         pass
+    finally:
+        if conn is not None:
+            conn.close()
     default_dir = str(DOWNLOADS_DIR / "Direct Links")
     return {
         "status": "success",
@@ -174,16 +180,19 @@ def save_downloader_settings(req: DownloaderSettingsRequest):
         except Exception as e:
             raise HTTPException(status_code=400, detail=f"Đường dẫn thư mục không hợp lệ: {e}")
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('direct_download_dir', ?)", (path,))
-    conn.commit()
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('direct_download_dir', ?)", (path,))
+        conn.commit()
+    finally:
+        conn.close()
     return {"status": "success", "direct_download_dir": path, "message": "Đã cập nhật thư mục tải Direct Links thành công!"}
 
 active_download_tasks = {}
 
 def record_downloaded_video_to_db(url: str, result: dict):
     """Ghi nhận video mới tải thành công vào CSDL và đồng bộ thư viện"""
+    conn = None
     try:
         from backend.database import get_connection
         import hashlib
@@ -206,9 +215,11 @@ def record_downloaded_video_to_db(url: str, result: dict):
                 status='downloaded'
         """, (vid_id, title, url, duration, f_path, platform))
         conn.commit()
-        conn.close()
     except Exception as e:
         logger.warning(f"Lỗi ghi video tải về vào DB: {e}")
+    finally:
+        if conn is not None:
+            conn.close()
 
     try:
         from backend.app import sync_local_videos_with_db
@@ -358,6 +369,7 @@ class ChannelVoiceSettingsRequest(BaseModel):
 @router.post("/channels/voice_settings")
 def update_channel_voice_settings(req: ChannelVoiceSettingsRequest):
     """Cập nhật cấu hình giọng đọc AI Edge-TTS cho Kênh"""
+    conn = None
     try:
         from backend.database import get_connection
         conn = get_connection()
@@ -368,10 +380,12 @@ def update_channel_voice_settings(req: ChannelVoiceSettingsRequest):
             WHERE channel_id = ?
         """, (req.tts_engine, req.channel_id))
         conn.commit()
-        conn.close()
         return {"success": True, "message": f"Đã cập nhật giọng đọc AI cho kênh {req.channel_id}!"}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Lỗi cập nhật cài đặt kênh: {str(e)}")
+    finally:
+        if conn is not None:
+            conn.close()
 
 # --- 7. Quản Lý Thư Viện Video (Video Management) ---
 @router.get("/videos/library")
@@ -380,23 +394,25 @@ def get_videos_library(limit: int = 150):
     try:
         # Tự động đồng bộ hóa các video trên đĩa (RSS, Direct Links, Local) trước khi trả về
         try:
-            from backend.app import sync_local_videos_with_db
-            sync_local_videos_with_db()
+            from backend.app import schedule_video_disk_sync
+            schedule_video_disk_sync()
         except Exception:
             pass
 
         conn = get_connection()
-        cursor = conn.cursor()
-        cursor.execute("""
-            SELECT v.id, v.channel_id, v.yt_video_id, v.title, v.original_url, v.duration, 
-                   v.download_path, v.rendered_path, v.status, v.created_at, v.platform,
-                   c.title AS channel_title, c.display_name AS channel_display_name
-            FROM videos v
-            LEFT JOIN channels c ON v.channel_id = c.channel_id
-            ORDER BY v.id DESC LIMIT ?
-        """, (limit,))
-        rows = cursor.fetchall()
-        conn.close()
+        try:
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT v.id, v.channel_id, v.yt_video_id, v.title, v.original_url, v.duration, 
+                       v.download_path, v.rendered_path, v.status, v.created_at, v.platform,
+                       c.title AS channel_title, c.display_name AS channel_display_name
+                FROM videos v
+                LEFT JOIN channels c ON v.channel_id = c.channel_id
+                ORDER BY v.id DESC LIMIT ?
+            """, (limit,))
+            rows = cursor.fetchall()
+        finally:
+            conn.close()
 
         videos = []
         for r in rows:
@@ -478,6 +494,7 @@ def get_videos_library(limit: int = 150):
 @router.delete("/videos/{video_id}")
 def delete_video(video_id: int):
     """Xóa video khỏi hệ thống và dọn dẹp file vật lý nếu có"""
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -499,10 +516,12 @@ def delete_video(video_id: int):
         cursor.execute("DELETE FROM videos WHERE id = ?", (video_id,))
         cursor.execute("DELETE FROM upload_tasks WHERE video_id = ?", (video_id,))
         conn.commit()
-        conn.close()
         return {"success": True, "message": "Đã xóa video khỏi danh sách"}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        if conn is not None:
+            conn.close()
 
 @router.get("/system/info")
 def get_system_info():
@@ -531,10 +550,12 @@ def campaign_scan_and_ingest_local(campaign_id: int):
     """Quét thư mục video cục bộ của chiến dịch và nạp vào hàng đợi render AI"""
     from backend.database import get_connection, log_campaign_event
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT id, name, local_folder_path, source_mode FROM campaigns WHERE id = ?", (campaign_id,))
-    camp = cursor.fetchone()
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id, name, local_folder_path, source_mode FROM campaigns WHERE id = ?", (campaign_id,))
+        camp = cursor.fetchone()
+    finally:
+        conn.close()
     
     if not camp:
         raise HTTPException(status_code=404, detail="Không tìm thấy chiến dịch")

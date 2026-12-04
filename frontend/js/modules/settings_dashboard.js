@@ -108,6 +108,9 @@ async function loadApiKeySettings(isManual = false, triggerBtn = null) {
             invEl.checked = Boolean(data.invisible_browser_automation);
         }
 
+        const omoEl = document.getElementById('settingOmoCaptchaKey');
+        if (omoEl) omoEl.value = data.omocaptcha_api_key || '';
+
 
         // Sync language dropdown without overriding the user's active session language
         const activeLang = (window.i18n ? window.i18n.currentLang : localStorage.getItem('app_language')) || data.app_language || 'vi';
@@ -539,6 +542,7 @@ async function saveApiKeySettings(btn) {
         follower_threshold_youtube: parseInt(document.getElementById('settingThresholdYoutube')?.value, 10) || followerThresholds.youtube,
         follower_threshold_facebook: parseInt(document.getElementById('settingThresholdFacebook')?.value, 10) || followerThresholds.facebook,
         invisible_browser_automation: document.getElementById('settingInvisibleAutomationToggle')?.checked ?? true,
+        omocaptcha_api_key: document.getElementById('settingOmoCaptchaKey')?.value || '',
     };
 
     try {
@@ -1368,7 +1372,7 @@ async function loadSchedulerSettings() {
         setParallelUploadsPreset(maxParallel);
 
         // Mega-Scale Concurrency Pools
-        const rssWorkers = data.rss_concurrent_workers || 15;
+        const rssWorkers = data.rss_concurrent_workers || 3;
         const profileWorkers = data.profile_sync_concurrent_workers || 3;
         const mRss = document.getElementById('modalRssConcurrentWorkers');
         if (mRss) mRss.value = rssWorkers;
@@ -1408,7 +1412,7 @@ async function saveSchedulerSettings(btn, fromModal = true) {
 
     let intervalInput, uploadInput, maxVidsInput, delayInput, autoDl, autoRd, saveByFolder;
     let autoRetry = true, maxRetries = 2, retryDelay = 15, watchdog = true, stuckTimeout = 15, minAccountCooldown = 60, maxParallelUploads = 1;
-    let rssConcurrentWorkers = 15, profileSyncConcurrentWorkers = 3;
+    let rssConcurrentWorkers = 3, profileSyncConcurrentWorkers = 3;
     let modalDlDir = undefined, modalRdDir = undefined;
 
     if (fromModal) {
@@ -1426,7 +1430,7 @@ async function saveSchedulerSettings(btn, fromModal = true) {
         stuckTimeout = parseInt(document.getElementById('modalStuckTimeout')?.value, 10) || 15;
         minAccountCooldown = parseInt(document.getElementById('modalMinAccountCooldown')?.value, 10) || 60;
         maxParallelUploads = Math.max(1, Math.min(20, parseInt(document.getElementById('modalMaxParallelUploads')?.value || 1, 10)));
-        rssConcurrentWorkers = Math.max(1, Math.min(50, parseInt(document.getElementById('modalRssConcurrentWorkers')?.value || document.getElementById('settingRssConcurrentWorkers')?.value || 15, 10)));
+        rssConcurrentWorkers = Math.max(1, Math.min(50, parseInt(document.getElementById('modalRssConcurrentWorkers')?.value || document.getElementById('settingRssConcurrentWorkers')?.value || 3, 10)));
         profileSyncConcurrentWorkers = Math.max(1, Math.min(10, parseInt(document.getElementById('schedProfileSyncConcurrentWorkers')?.value || document.getElementById('modalProfileSyncConcurrentWorkers')?.value || document.getElementById('settingProfileSyncConcurrentWorkers')?.value || 3, 10)));
         modalDlDir = document.getElementById('modalDefaultDownloadDir')?.value?.trim();
         modalRdDir = document.getElementById('modalDefaultRenderDir')?.value?.trim();
@@ -1444,7 +1448,7 @@ async function saveSchedulerSettings(btn, fromModal = true) {
         watchdog = document.getElementById('modalWatchdogToggle')?.checked ?? true;
         stuckTimeout = parseInt(document.getElementById('modalStuckTimeout')?.value, 10) || 15;
         minAccountCooldown = parseInt(document.getElementById('settingMinAccountCooldown')?.value, 10) || 60;
-        rssConcurrentWorkers = Math.max(1, Math.min(50, parseInt(document.getElementById('settingRssConcurrentWorkers')?.value || document.getElementById('modalRssConcurrentWorkers')?.value || 15, 10)));
+        rssConcurrentWorkers = Math.max(1, Math.min(50, parseInt(document.getElementById('settingRssConcurrentWorkers')?.value || document.getElementById('modalRssConcurrentWorkers')?.value || 3, 10)));
         profileSyncConcurrentWorkers = Math.max(1, Math.min(10, parseInt(document.getElementById('schedProfileSyncConcurrentWorkers')?.value || document.getElementById('settingProfileSyncConcurrentWorkers')?.value || document.getElementById('modalProfileSyncConcurrentWorkers')?.value || 3, 10)));
     }
 

@@ -4,6 +4,7 @@ import json
 import random
 import threading
 import concurrent.futures
+from typing import Optional
 from datetime import datetime, timedelta
 from backend.database import log_event, get_connection
 from backend.modules.yt_monitor import yt_monitor
@@ -56,6 +57,9 @@ class BackgroundScheduler:
     """
     def __init__(self):
         self.is_running = False
+        self._state_lock = threading.RLock()
+        self._run_generation = 0
+        self._stop_event = threading.Event()
         self._thread = None
         self.rss_interval_minutes = 15
         self.upload_interval_seconds = 60
@@ -80,8 +84,8 @@ class BackgroundScheduler:
         self._active_upload_lock = threading.Lock()
         self._upload_pool = concurrent.futures.ThreadPoolExecutor(max_workers=20, thread_name_prefix="UploadWorker")
         
-        # Cấu hình đa luồng xử lý quy mô lớn (Mega-Scale Farm: 3000-4000 kênh & 1000 profiles)
-        self.rss_concurrent_workers = 15
+        # Cấu hình đa luồng quét RSS an toàn mặc định (3 luồng để tránh YouTube bot detection trên cùng IP; tùy chỉnh tối đa 50)
+        self.rss_concurrent_workers = 3
         self.profile_sync_concurrent_workers = 3
         
         # Cấu hình quét follower định kỳ & giờ cố định hàng ngày
@@ -95,12 +99,20 @@ class BackgroundScheduler:
         self.load_settings()
     def load_settings(self):
         """Đọc cấu hình scheduler từ SQLite settings table"""
+        conn = None
         try:
             conn = get_connection()
             cursor = conn.cursor()
             cursor.execute("SELECT key, value FROM settings")
             db_settings = dict(cursor.fetchall())
-            conn.close()
+        except Exception as e:
+            log_event("WARNING", f"Lỗi đọc cấu hình scheduler từ DB: {e}")
+            return
+        finally:
+            if conn is not None:
+                conn.close()
+
+        try:
             if "scheduler_interval_minutes" in db_settings:
                 self.rss_interval_minutes = max(1, int(db_settings["scheduler_interval_minutes"]))
             if "upload_interval_seconds" in db_settings:
@@ -208,6 +220,7 @@ class BackgroundScheduler:
         - is_startup=True: Khởi động hệ thống, tự động reset tất cả các task dở dang ở 'processing' về 'queued'
         - is_startup=False: Quét runtime, tự động reset các task ở 'processing' quá stuck_timeout_minutes
         """
+        conn = None
         try:
             conn = get_connection()
             cursor = conn.cursor()
@@ -267,29 +280,53 @@ class BackgroundScheduler:
                 except Exception as e_eng_rec:
                     log_event("WARNING", f"[WATCHDOG] Lỗi phục hồi engagement_tasks khi khởi động: {e_eng_rec}")
 
-                conn.close()
                 return
             # Runtime check
             if not self.watchdog_enabled:
-                conn.close()
                 return
             timeout_delta = timedelta(minutes=self.stuck_timeout_minutes)
             cursor.execute("""
                 SELECT ut.id, ut.video_id, ut.title, gp.gpm_id, ut.processing_started_at,
-                       COALESCE(ut.retry_count, 0) as retry_count
+                       COALESCE(ut.retry_count, 0) as retry_count, v.channel_id
                 FROM upload_tasks ut
                 LEFT JOIN gpm_profiles gp ON ut.gpm_profile_id = gp.id
+                LEFT JOIN videos v ON ut.video_id = v.id
                 WHERE ut.status = 'processing'
             """)
             running_tasks = cursor.fetchall()
+
+            warmup_channel_ids = set()
+            try:
+                cursor.execute("SELECT channel_id, channel_ids FROM campaigns WHERE warmup_mode = 1")
+                for wc in cursor.fetchall():
+                    if wc["channel_id"]:
+                        warmup_channel_ids.add(wc["channel_id"])
+                    if wc["channel_ids"]:
+                        try:
+                            for cid_item in json.loads(wc["channel_ids"]):
+                                if cid_item:
+                                    warmup_channel_ids.add(cid_item)
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+
             for t in running_tasks:
                 tid = t["id"]
                 p_start_str = t["processing_started_at"]
                 is_stuck = False
+                eff_timeout = timeout_delta
+                gpm_id_chk = t["gpm_id"] or ""
+                with self._active_upload_lock:
+                    is_actively_running = gpm_id_chk in self._active_uploading_profiles
+                if is_actively_running and t["channel_id"] and t["channel_id"] in warmup_channel_ids:
+                    # Cộng thêm thời gian lướt feed làm ấm để Watchdog không ngắt nhầm task đang warm-up hợp lệ
+                    eff_timeout = timedelta(minutes=self.stuck_timeout_minutes + 15)
+
                 if p_start_str:
                     try:
                         p_start = datetime.strptime(p_start_str, "%Y-%m-%d %H:%M:%S")
-                        if now_dt - p_start > timeout_delta:
+                        if now_dt - p_start > eff_timeout:
                             is_stuck = True
                     except Exception:
                         is_stuck = True
@@ -354,40 +391,81 @@ class BackgroundScheduler:
                             ).start()
                         except Exception:
                             pass
-            conn.close()
         except Exception as ex:
             log_event("WARNING", f"[WATCHDOG] Lỗi khi xử lý phục hồi task treo: {ex}")
+        finally:
+            if conn is not None:
+                conn.close()
+    def _should_continue(self, generation: Optional[int] = None, stop_event: Optional[threading.Event] = None) -> bool:
+        if not self.is_running:
+            return False
+        if stop_event is not None and stop_event.is_set():
+            return False
+        if generation is not None and generation != self._run_generation:
+            return False
+        return True
+
+    @staticmethod
+    def _wait_interruptible(seconds: float, stop_event: Optional[threading.Event] = None):
+        if stop_event is not None:
+            stop_event.wait(timeout=seconds)
+        else:
+            time.sleep(seconds)
+
     def start(self):
-        if self.is_running:
-            return
-        self.is_running = True
+        with self._state_lock:
+            if self.is_running:
+                return
+            self.is_running = True
+            self._run_generation += 1
+            gen = self._run_generation
+            stop_event = threading.Event()
+            self._stop_event = stop_event
+
         # 0. Watchdog: Phục hồi ngay các task bị dở dang (processing) do tắt máy/khởi động lại
         try:
             self._recover_stuck_tasks(is_startup=True)
         except Exception as e:
             log_event("WARNING", f"[WATCHDOG] Lỗi kiểm tra task dở dang khi khởi động: {e}")
-        # 1. Thread riêng cho hàng đợi Upload (chạy độc lập, không bị block bởi download/render video)
-        self._upload_thread = threading.Thread(target=self._upload_loop, daemon=True, name="UploadWorker")
-        self._upload_thread.start()
-        # 2. Thread riêng cho quét RSS và tải/render video
-        self._rss_thread = threading.Thread(target=self._rss_loop, daemon=True, name="RSSScanner")
-        self._rss_thread.start()
-        # 3. Thread riêng cho bảo trì định kỳ (dọn file, quét follower, báo cáo telegram)
-        self._maintenance_thread = threading.Thread(target=self._maintenance_loop, daemon=True, name="MaintenanceWorker")
-        self._maintenance_thread.start()
+
+        with self._state_lock:
+            if not self._should_continue(gen, stop_event):
+                return
+            # 1. Thread riêng cho hàng đợi Upload (chạy độc lập, không bị block bởi download/render video)
+            self._upload_thread = threading.Thread(
+                target=self._upload_loop, args=(gen, stop_event), daemon=True, name="UploadWorker"
+            )
+            self._upload_thread.start()
+            # 2. Thread riêng cho quét RSS và tải/render video
+            self._rss_thread = threading.Thread(
+                target=self._rss_loop, args=(gen, stop_event), daemon=True, name="RSSScanner"
+            )
+            self._rss_thread.start()
+            # 3. Thread riêng cho bảo trì định kỳ (dọn file, quét follower, báo cáo telegram)
+            self._maintenance_thread = threading.Thread(
+                target=self._maintenance_loop, args=(gen, stop_event), daemon=True, name="MaintenanceWorker"
+            )
+            self._maintenance_thread.start()
         log_event("INFO", f"Background Scheduler đã khởi động (Upload worker: {self.upload_interval_seconds}s, RSS worker: {self.rss_interval_minutes}p, Auto-Retry: {'BẬT' if self.auto_retry_enabled else 'TẮT'}, Watchdog: {'BẬT' if self.watchdog_enabled else 'TẮT'}).")
+
     def stop(self):
-        self.is_running = False
-    def _upload_loop(self):
+        with self._state_lock:
+            self.is_running = False
+            self._run_generation += 1
+            ev = self._stop_event
+        if ev is not None:
+            ev.set()
+
+    def _upload_loop(self, generation: Optional[int] = None, stop_event: Optional[threading.Event] = None):
         """Vòng lặp xử lý hàng đợi Upload độc lập - KHÔNG BAO GIỜ bị nghẽn bởi render video"""
         last_upload_check = 0
         last_watchdog_check = 0
-        while self.is_running:
+        while self._should_continue(generation, stop_event):
             # Kiểm tra trạng thái bản quyền: Nếu máy chưa kích hoạt key -> Không xử lý hàng đợi upload
             try:
                 from backend.modules.license_manager import get_license_info
                 if not get_license_info().get("is_active"):
-                    time.sleep(10)
+                    self._wait_interruptible(10, stop_event)
                     continue
             except Exception:
                 pass
@@ -413,22 +491,25 @@ class BackgroundScheduler:
                     self._process_pending_engagements()
                 except Exception as e:
                     log_event("WARNING", f"[ENGAGEMENT WORKER] Lỗi xử lý tương tác 30 phút vàng: {str(e)}")
-            time.sleep(3)
-    def _rss_loop(self):
+            self._wait_interruptible(3, stop_event)
+
+    def _rss_loop(self, generation: Optional[int] = None, stop_event: Optional[threading.Event] = None):
         """Vòng lặp quét RSS, tải video và render AI chạy ngầm riêng biệt"""
         last_rss_check = 0
-        while self.is_running:
+        last_backlog_check = 0
+        while self._should_continue(generation, stop_event):
             # Kiểm tra trạng thái bản quyền: Nếu máy chưa kích hoạt key -> Không quét hoặc tải video ngầm
             try:
                 from backend.modules.license_manager import get_license_info
                 if not get_license_info().get("is_active"):
-                    time.sleep(15)
+                    self._wait_interruptible(15, stop_event)
                     continue
             except Exception:
                 pass
 
             now = time.time()
             rss_delay_secs = max(60, self.rss_interval_minutes * 60)
+            ran_rss = False
             if now - last_rss_check >= rss_delay_secs:
                 if self.auto_download:
                     try:
@@ -439,30 +520,49 @@ class BackgroundScheduler:
                         )
                         if total_new > 0:
                             log_event("INFO", f"[RSS WORKER] Đã quét chu kỳ ({self.rss_interval_minutes}p): phát hiện và tải về {total_new} video mới qua RSS.")
-                        
-                        # Tự động kiểm tra và bù video từ kho vào hàng đợi cho tất cả các chiến dịch đang bật
-                        try:
-                            from backend.database import get_connection
-                            from backend.modules.distributor import distributor
-                            c_conn = get_connection()
-                            c_cur = c_conn.cursor()
-                            c_cur.execute("SELECT * FROM campaigns WHERE is_active = 1")
-                            active_camps = [dict(r) for r in c_cur.fetchall()]
-                            c_conn.close()
-                            for camp in active_camps:
-                                sch_cnt = distributor.distribute_campaign_backlog(camp)
-                                if sch_cnt > 0:
-                                    log_event("INFO", f"[CAMPAIGN AUTO-FEED] Chiến dịch '{camp.get('name')}': Đã tự động lên lịch {sch_cnt} video từ kho lưu trữ.")
-                        except Exception as e_feed:
-                            log_event("WARNING", f"[CAMPAIGN AUTO-FEED] Lỗi khi tự động bù video từ kho: {str(e_feed)}")
                     except Exception as e:
                         log_event("WARNING", f"[RSS WORKER] Lỗi quét RSS: {str(e)}")
                 last_rss_check = time.time()
-            time.sleep(5)
-    def _maintenance_loop(self):
+                ran_rss = True
+
+            if not self._should_continue(generation, stop_event):
+                break
+
+            # Tự động kiểm tra và bù video từ kho vào các khung giờ trống cho mọi chiến dịch đang bật
+            # Chạy ngay sau chu kỳ RSS và định kỳ mỗi 120s (kể cả khi tạm tắt auto_download)
+            if ran_rss or (time.time() - last_backlog_check >= 120):
+                try:
+                    from backend.database import get_connection
+                    from backend.modules.distributor import distributor
+                    c_conn = None
+                    try:
+                        c_conn = get_connection()
+                        c_cur = c_conn.cursor()
+                        c_cur.execute("""
+                            SELECT * FROM campaigns
+                            WHERE is_active = 1
+                              AND COALESCE(auto_upload, 1) != 0
+                              AND COALESCE(warmup_only, 0) = 0
+                        """)
+                        active_camps = [dict(r) for r in c_cur.fetchall()]
+                    finally:
+                        if c_conn is not None:
+                            c_conn.close()
+                    for camp in active_camps:
+                        if not self._should_continue(generation, stop_event):
+                            break
+                        sch_cnt = distributor.distribute_campaign_backlog(camp)
+                        if sch_cnt > 0:
+                            log_event("INFO", f"[CAMPAIGN AUTO-FEED] Chiến dịch '{camp.get('name')}': Đã tự động lên lịch {sch_cnt} video từ kho lưu trữ.")
+                except Exception as e_feed:
+                    log_event("WARNING", f"[CAMPAIGN AUTO-FEED] Lỗi khi tự động bù video từ kho: {str(e_feed)}")
+                last_backlog_check = time.time()
+            self._wait_interruptible(5, stop_event)
+
+    def _maintenance_loop(self, generation: Optional[int] = None, stop_event: Optional[threading.Event] = None):
         """Vòng lặp xử lý dọn dẹp file, quét follower và báo cáo telegram"""
         last_cleanup_check = 0
-        while self.is_running:
+        while self._should_continue(generation, stop_event):
             now = time.time()
             # 1. Tự động kiểm tra dọn dẹp file MP4 đã đăng quá hạn và file log cũ > 30 ngày (mỗi 1 giờ)
             if now - last_cleanup_check > 3600:
@@ -477,15 +577,23 @@ class BackgroundScheduler:
                 except Exception:
                     pass
                 try:
+                    from backend.database import checkpoint_wal
+                    checkpoint_wal()
+                except Exception:
+                    pass
+                m_conn = None
+                try:
                     from backend.database import get_connection
                     m_conn = get_connection()
                     m_cur = m_conn.cursor()
                     m_cur.execute("DELETE FROM system_logs WHERE created_at < datetime('now', '-30 days')")
                     m_cur.execute("DELETE FROM campaign_logs WHERE created_at < datetime('now', '-30 days')")
                     m_conn.commit()
-                    m_conn.close()
                 except Exception:
                     pass
+                finally:
+                    if m_conn is not None:
+                        m_conn.close()
                 last_cleanup_check = time.time()
             # 2. Tự động kiểm tra lịch quét chỉ số / Follower TikTok định kỳ
             try:
@@ -502,11 +610,13 @@ class BackgroundScheduler:
                 self._check_and_trigger_warmup_only_campaigns(now)
             except Exception as e:
                 log_event("WARNING", f"[WARM-UP SCHEDULER] Lỗi kiểm tra lịch nuôi nick: {e}")
-            time.sleep(10)
+            self._wait_interruptible(10, stop_event)
+    
     def _check_and_trigger_daily_reports(self, now):
         """Kiểm tra và tự động gửi Báo cáo hoạt động ngày cho các nhóm Telegram theo daily_report_time"""
         now_hm = datetime.now().strftime("%H:%M")
         today_str = datetime.now().strftime("%Y-%m-%d")
+        conn = None
         try:
             conn = get_connection()
             cursor = conn.cursor()
@@ -534,9 +644,11 @@ class BackgroundScheduler:
                         except Exception as ex:
                             log_event("WARNING", f"[SCHEDULER] Lỗi gửi báo cáo ngày tới '{cname}': {ex}")
                     threading.Thread(target=_async_send_report, daemon=True).start()
-            conn.close()
         except Exception:
             pass
+        finally:
+            if conn is not None:
+                conn.close()
 
     def _check_and_trigger_warmup_only_campaigns(self, now):
         """
@@ -551,6 +663,7 @@ class BackgroundScheduler:
         weekday_map = {0: "mon", 1: "tue", 2: "wed", 3: "thu", 4: "fri", 5: "sat", 6: "sun"}
         cur_dow = weekday_map.get(now_dt.weekday(), "mon")
 
+        conn = None
         try:
             conn = get_connection()
             cursor = conn.cursor()
@@ -561,8 +674,14 @@ class BackgroundScheduler:
                 WHERE is_active = 1 AND warmup_only = 1
             """)
             warmup_camps = [dict(r) for r in cursor.fetchall()]
-            conn.close()
+        except Exception as ex:
+            log_event("WARNING", f"[WARM-UP SCHEDULER] Lỗi kiểm tra lịch nuôi nick: {ex}")
+            return
+        finally:
+            if conn is not None:
+                conn.close()
 
+        try:
             if not warmup_camps:
                 return
 
@@ -577,7 +696,15 @@ class BackgroundScheduler:
                     continue
 
                 raw_slots = [s.strip() for s in (camp.get("post_schedule") or "11:30, 18:00, 20:30").split(",") if s.strip()]
-                for slot in raw_slots:
+                for raw_slot in raw_slots:
+                    try:
+                        parts = raw_slot.split(":")
+                        if len(parts) == 2:
+                            slot = f"{int(parts[0]):02d}:{int(parts[1]):02d}"
+                        else:
+                            slot = raw_slot
+                    except Exception:
+                        slot = raw_slot
                     if slot == now_hm:
                         slot_key = f"warmup_{camp_id}_{today_str}_{slot}"
                         if slot_key in self._triggered_warmup_slots:
@@ -619,16 +746,19 @@ class BackgroundScheduler:
         from backend.modules.tiktok_tracker import set_profile_busy
         from playwright.sync_api import sync_playwright
 
+        conn = None
         try:
             conn = get_connection()
             cursor = conn.cursor()
             placeholders = ",".join("?" * len(gpm_db_ids))
             cursor.execute(f"SELECT id, gpm_id, name, browser_type FROM gpm_profiles WHERE id IN ({placeholders})", tuple(gpm_db_ids))
             profiles = [dict(r) for r in cursor.fetchall()]
-            conn.close()
         except Exception as ex:
             log_event("WARNING", f"[WARM-UP] Không thể lấy thông tin profiles cho chiến dịch #{camp_id}: {ex}")
             return
+        finally:
+            if conn is not None:
+                conn.close()
 
         for p in profiles:
             gid = p.get("gpm_id")
@@ -665,18 +795,22 @@ class BackgroundScheduler:
                         pass
 
                 # Ghi lịch sử chiến dịch
-                conn2 = get_connection()
-                c2 = conn2.cursor()
-                c2.execute("""
-                    INSERT INTO campaign_logs (campaign_id, level, action, message, details)
-                    VALUES (?, 'SUCCESS', 'warmup', ?, ?)
-                """, (
-                    camp_id,
-                    f"Đã hoàn thành phiên lướt TikTok nuôi nick cho profile '{p_name}': xem {res.get('videos_watched', 0)} video, {res.get('likes_given', 0)} like trong {res.get('duration_minutes', 0)} phút.",
-                    json.dumps(res, ensure_ascii=False)
-                ))
-                conn2.commit()
-                conn2.close()
+                conn2 = None
+                try:
+                    conn2 = get_connection()
+                    c2 = conn2.cursor()
+                    c2.execute("""
+                        INSERT INTO campaign_logs (campaign_id, level, action, message, details)
+                        VALUES (?, 'SUCCESS', 'warmup', ?, ?)
+                    """, (
+                        camp_id,
+                        f"Đã hoàn thành phiên lướt TikTok nuôi nick cho profile '{p_name}': xem {res.get('videos_watched', 0)} video, {res.get('likes_given', 0)} like trong {res.get('duration_minutes', 0)} phút.",
+                        json.dumps(res, ensure_ascii=False)
+                    ))
+                    conn2.commit()
+                finally:
+                    if conn2 is not None:
+                        conn2.close()
 
             except Exception as e:
                 log_event("WARNING", f"[WARM-UP ONLY] Lỗi khi warm-up profile '{p_name}': {e}")
@@ -1048,15 +1182,63 @@ class BackgroundScheduler:
         now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
 
         try:
-            conn = get_connection()
-            cursor = conn.cursor()
+            conn_pre = get_connection()
+            try:
+                cursor = conn_pre.cursor()
 
-            # Lấy thông tin platform và browser_type của profile
-            cursor.execute("SELECT platform, browser_type FROM gpm_profiles WHERE gpm_id = ? LIMIT 1", (gpm_id,))
-            p_row = cursor.fetchone()
-            p_platform = (p_row["platform"] if p_row and p_row["platform"] else "tiktok").lower()
-            p_browser = (p_row["browser_type"] if p_row and p_row["browser_type"] else "auto").lower()
-            conn.close()
+                # Lấy thông tin platform và browser_type của profile + cấu hình warm-up của chiến dịch
+                cursor.execute("SELECT platform, browser_type FROM gpm_profiles WHERE gpm_id = ? LIMIT 1", (gpm_id,))
+                p_row = cursor.fetchone()
+                p_platform = (p_row["platform"] if p_row and p_row["platform"] else "tiktok").lower()
+                p_browser = (p_row["browser_type"] if p_row and p_row["browser_type"] else "auto").lower()
+
+                enable_pre_warmup = False
+                warmup_mins_arg = None
+                try:
+                    ch_id = task.get("channel_id")
+                    cursor.execute("""
+                        SELECT id, channel_id, channel_ids, gpm_profile_id, gpm_profile_ids,
+                               warmup_mode, warmup_duration_mins, is_active
+                        FROM campaigns
+                        ORDER BY is_active DESC, id DESC
+                    """)
+                    camp_rows = [dict(cr) for cr in cursor.fetchall()]
+                    matched_camp = None
+                    if ch_id:
+                        for cr in camp_rows:
+                            c_cids = []
+                            try:
+                                c_cids = json.loads(cr.get("channel_ids") or "[]")
+                            except Exception:
+                                pass
+                            if not c_cids and cr.get("channel_id"):
+                                c_cids = [cr["channel_id"]]
+                            if ch_id in c_cids:
+                                matched_camp = cr
+                                break
+                    if not matched_camp and task.get("gpm_profile_id"):
+                        pid_val = task.get("gpm_profile_id")
+                        for cr in camp_rows:
+                            c_pids = []
+                            try:
+                                c_pids = json.loads(cr.get("gpm_profile_ids") or "[]")
+                            except Exception:
+                                pass
+                            if cr.get("gpm_profile_id"):
+                                c_pids.append(cr["gpm_profile_id"])
+                            if pid_val in c_pids:
+                                matched_camp = cr
+                                break
+                    if matched_camp and matched_camp.get("warmup_mode") == 1:
+                        enable_pre_warmup = True
+                        raw_wm = matched_camp.get("warmup_duration_mins")
+                        if raw_wm is not None and float(raw_wm) > 0:
+                            safe_max_wm = max(2.0, float(self.stuck_timeout_minutes or 15) - 5.0)
+                            warmup_mins_arg = min(float(raw_wm), safe_max_wm)
+                except Exception:
+                    pass
+            finally:
+                conn_pre.close()
 
             # Tự động đảm bảo trình duyệt sẵn sàng
             from backend.modules.browser_adapters import browser_manager
@@ -1077,15 +1259,19 @@ class BackgroundScheduler:
                     tags=tags,
                     browser_type=p_browser,
                     auto_post=True,
-                    close_browser_on_finish=True
+                    close_browser_on_finish=True,
+                    enable_warmup=enable_pre_warmup,
+                    warmup_minutes=warmup_mins_arg,
                 )
             except Exception as ex:
                 res = {"success": False, "message": f"Ngoại lệ khi upload: {str(ex)}"}
 
-            conn = get_connection()
-            try:
-                cursor = conn.cursor()
-                if res.get("success"):
+            if res.get("success"):
+                camp_cfg_data = None
+                total_p = 1
+                conn = get_connection()
+                try:
+                    cursor = conn.cursor()
                     cursor.execute("""
                         UPDATE upload_tasks 
                         SET status = 'completed', 
@@ -1098,13 +1284,6 @@ class BackgroundScheduler:
                         cursor.execute("UPDATE videos SET status = 'uploaded' WHERE id = ?", (task["video_id"],))
                     conn.commit()
 
-                    vtag = task.get("variant_tag", "")
-                    vtag_str = f" ({vtag})" if vtag else ""
-                    log_event(
-                        "SUCCESS", 
-                        f"🚀 [GOLDEN 30-MIN] Video #{task.get('video_id')}{vtag_str} đã đăng thành công lên @{gpm_id} (Task #{task_id}) lúc {now_str}!"
-                    )
-
                     try:
                         ch_id = task.get("channel_id")
                         cursor.execute("""
@@ -1116,93 +1295,119 @@ class BackgroundScheduler:
                         """, (ch_id, f"%{ch_id}%"))
                         camp_cfg = cursor.fetchone()
                         if camp_cfg and camp_cfg["auto_engagement_enabled"]:
-                            camp_id = camp_cfg["id"]
-                            p_url = res.get("post_url", "") or ""
-                            if camp_cfg["auto_pin_comment"] != 0:
-                                should_pin = (random.random() < 0.80)
-                                if should_pin:
-                                    delay_p = random.randint(3, 8)
-                                    pin_dt = now_dt + timedelta(minutes=delay_p, seconds=random.randint(0, 59))
-                                    pin_str = pin_dt.strftime("%Y-%m-%d %H:%M:%S")
+                            camp_cfg_data = dict(camp_cfg)
+                            vid_id = task.get("video_id")
+                            if vid_id:
+                                try:
+                                    cursor.execute("SELECT COUNT(*) as cnt FROM upload_tasks WHERE video_id = ?", (vid_id,))
+                                    cnt_r = cursor.fetchone()
+                                    if cnt_r and cnt_r["cnt"] > 0:
+                                        total_p = cnt_r["cnt"]
+                                except Exception:
+                                    pass
+                    except Exception as ex_eng_cfg:
+                        log_event("WARNING", f"Lỗi đọc cấu hình Golden Engagement Tasks: {ex_eng_cfg}")
+                finally:
+                    conn.close()
 
-                                    curr_part = task.get("part_number") or 1
-                                    vid_id = task.get("video_id")
-                                    total_p = 1
-                                    if vid_id:
-                                        try:
-                                            cursor.execute("SELECT COUNT(*) as cnt FROM upload_tasks WHERE video_id = ?", (vid_id,))
-                                            cnt_r = cursor.fetchone()
-                                            if cnt_r and cnt_r["cnt"] > 0:
-                                                total_p = cnt_r["cnt"]
-                                        except Exception:
-                                            pass
+                vtag = task.get("variant_tag", "")
+                vtag_str = f" ({vtag})" if vtag else ""
+                log_event(
+                    "SUCCESS", 
+                    f"🚀 [GOLDEN 30-MIN] Video #{task.get('video_id')}{vtag_str} đã đăng thành công lên @{gpm_id} (Task #{task_id}) lúc {now_str}!"
+                )
 
-                                    from backend.modules.engagement_bot import engagement_bot
-                                    seed_dict = engagement_bot.generate_seed_debate_comment(
-                                        title=title,
-                                        hook_copy=task.get("hook_copy") or "",
-                                        part_number=curr_part,
-                                        total_parts=total_p,
-                                        ai_provider=camp_cfg["ai_provider"] or "default",
-                                        ai_model=camp_cfg["ai_model"] or "default"
-                                    )
-                                    payload_json = json.dumps({
-                                        "comment_text": seed_dict.get("comment", ""),
-                                        "language": seed_dict.get("language", "vi"),
-                                        "created_reason": "auto_pilot_campaign"
-                                    }, ensure_ascii=False)
-                                    cursor.execute("""
+                if camp_cfg_data:
+                    # Thực hiện gọi AI bên ngoài mọi transaction DB để tránh giữ khóa SQLite
+                    try:
+                        camp_id = camp_cfg_data["id"]
+                        p_url = res.get("post_url", "") or ""
+                        pin_schedule_info = None
+                        reply_schedule_info = None
+                        if camp_cfg_data["auto_pin_comment"] != 0 and random.random() < 0.80:
+                            delay_p = random.randint(3, 8)
+                            pin_dt = now_dt + timedelta(minutes=delay_p, seconds=random.randint(0, 59))
+                            pin_str = pin_dt.strftime("%Y-%m-%d %H:%M:%S")
+                            curr_part = task.get("part_number") or 1
+                            from backend.modules.engagement_bot import engagement_bot
+                            seed_dict = engagement_bot.generate_seed_debate_comment(
+                                title=title,
+                                hook_copy=task.get("hook_copy") or "",
+                                part_number=curr_part,
+                                total_parts=total_p,
+                                ai_provider=camp_cfg_data["ai_provider"] or "default",
+                                ai_model=camp_cfg_data["ai_model"] or "default"
+                            )
+                            payload_json = json.dumps({
+                                "comment_text": seed_dict.get("comment", ""),
+                                "language": seed_dict.get("language", "vi"),
+                                "created_reason": "auto_pilot_campaign"
+                            }, ensure_ascii=False)
+                            pin_schedule_info = (pin_str, payload_json, seed_dict.get("comment"))
+
+                        if camp_cfg_data["auto_reply_comments"] != 0:
+                            delay_r = max(5, camp_cfg_data["reply_comments_delay_mins"] or 20)
+                            rep_dt = now_dt + timedelta(minutes=delay_r, seconds=random.randint(0, 120))
+                            reply_schedule_info = rep_dt.strftime("%Y-%m-%d %H:%M:%S")
+
+                        if pin_schedule_info or reply_schedule_info:
+                            eng_conn = get_connection()
+                            try:
+                                eng_cur = eng_conn.cursor()
+                                if pin_schedule_info:
+                                    pin_str, payload_json, seed_comment = pin_schedule_info
+                                    eng_cur.execute("""
                                         SELECT COUNT(*) as cnt FROM engagement_tasks
                                         WHERE upload_task_id = ? AND task_type = 'pin_comment'
                                     """, (task_id,))
-                                    if cursor.fetchone()["cnt"] == 0:
-                                        cursor.execute("""
+                                    if eng_cur.fetchone()["cnt"] == 0:
+                                        eng_cur.execute("""
                                             INSERT INTO engagement_tasks (
                                                 upload_task_id, campaign_id, gpm_profile_id, post_url,
                                                 task_type, status, scheduled_time, payload
                                             ) VALUES (?, ?, ?, ?, 'pin_comment', 'pending', ?, ?)
                                         """, (task_id, camp_id, task.get("gpm_profile_id"), p_url, pin_str, payload_json))
-                                        conn.commit()
-                                        log_event("SUCCESS", f"🔥 [GOLDEN 30-MIN] Đã lên lịch tự động Ghim comment mồi cho Task #{task_id} lúc {pin_str}: '{seed_dict.get('comment')}'")
-
-                            if camp_cfg["auto_reply_comments"] != 0:
-                                delay_r = max(5, camp_cfg["reply_comments_delay_mins"] or 20)
-                                rep_dt = now_dt + timedelta(minutes=delay_r, seconds=random.randint(0, 120))
-                                rep_str = rep_dt.strftime("%Y-%m-%d %H:%M:%S")
-                                cursor.execute("""
-                                    SELECT COUNT(*) as cnt FROM engagement_tasks
-                                    WHERE upload_task_id = ? AND task_type = 'reply_comments'
-                                Lonely: """, (task_id,))
-                                if cursor.fetchone()["cnt"] == 0:
-                                    cursor.execute("""
-                                        INSERT INTO engagement_tasks (
-                                            upload_task_id, campaign_id, gpm_profile_id, post_url,
-                                            task_type, status, scheduled_time
-                                        ) VALUES (?, ?, ?, ?, 'reply_comments', 'pending', ?)
-                                    """, (task_id, camp_id, task.get("gpm_profile_id"), p_url, rep_str))
-                                    conn.commit()
-                                    log_event("SUCCESS", f"💬 [GOLDEN 30-MIN] Đã lên lịch tự động Rep bình luận khán giả cho Task #{task_id} lúc {rep_str}")
+                                        log_event("SUCCESS", f"🔥 [GOLDEN 30-MIN] Đã lên lịch tự động Ghim comment mồi cho Task #{task_id} lúc {pin_str}: '{seed_comment}'")
+                                if reply_schedule_info:
+                                    eng_cur.execute("""
+                                        SELECT COUNT(*) as cnt FROM engagement_tasks
+                                        WHERE upload_task_id = ? AND task_type = 'reply_comments'
+                                    """, (task_id,))
+                                    if eng_cur.fetchone()["cnt"] == 0:
+                                        eng_cur.execute("""
+                                            INSERT INTO engagement_tasks (
+                                                upload_task_id, campaign_id, gpm_profile_id, post_url,
+                                                task_type, status, scheduled_time
+                                            ) VALUES (?, ?, ?, ?, 'reply_comments', 'pending', ?)
+                                        """, (task_id, camp_id, task.get("gpm_profile_id"), p_url, reply_schedule_info))
+                                        log_event("SUCCESS", f"💬 [GOLDEN 30-MIN] Đã lên lịch tự động Rep bình luận khán giả cho Task #{task_id} lúc {reply_schedule_info}")
+                                eng_conn.commit()
+                            finally:
+                                eng_conn.close()
                     except Exception as ex_eng:
                         log_event("WARNING", f"Lỗi khởi tạo Golden Engagement Tasks: {ex_eng}")
 
-                    # Gửi thông báo nhắc nhở checklist tới Telegram
-                    try:
-                        from backend.modules.notifier import notifier
-                        threading.Thread(
-                            target=notifier.send_first_30min_checklist,
-                            kwargs={
-                                "task_id": task_id,
-                                "profile_name": gpm_id,
-                                "username": task.get("tiktok_username") or gpm_id,
-                                "title": title,
-                                "post_time": now_str,
-                                "variant_tag": vtag
-                            },
-                            daemon=True
-                        ).start()
-                    except Exception:
-                        pass
-                else:
+                # Gửi thông báo nhắc nhở checklist tới Telegram
+                try:
+                    from backend.modules.notifier import notifier
+                    threading.Thread(
+                        target=notifier.send_first_30min_checklist,
+                        kwargs={
+                            "task_id": task_id,
+                            "profile_name": gpm_id,
+                            "username": task.get("tiktok_username") or gpm_id,
+                            "title": title,
+                            "post_time": now_str,
+                            "variant_tag": vtag
+                        },
+                        daemon=True
+                    ).start()
+                except Exception:
+                    pass
+            else:
+                conn = get_connection()
+                try:
+                    cursor = conn.cursor()
                     fail_msg = res.get("message", "Lỗi không xác định khi upload")
                     can_retry = (
                         self.auto_retry_enabled 
@@ -1256,8 +1461,8 @@ class BackgroundScheduler:
                             ).start()
                         except Exception:
                             pass
-            finally:
-                conn.close()
+                finally:
+                    conn.close()
         except Exception as e_task:
             log_event("ERROR", f"[UPLOAD WORKER] Lỗi thực thi Task #{task_id}: {e_task}")
         finally:

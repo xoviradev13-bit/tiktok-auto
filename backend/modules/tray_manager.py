@@ -110,26 +110,32 @@ def set_autostart(enabled: bool) -> bool:
 # ─── DATABASE SETTINGS: MINIMIZE TO TRAY ──────────────────────────────────────
 
 def _get_db_setting(key: str, default: str = "") -> str:
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
         cursor.execute("SELECT value FROM settings WHERE key = ?", (key,))
         row = cursor.fetchone()
-        conn.close()
         return row["value"] if row else default
     except Exception:
         return default
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def _save_db_setting(key: str, value: str):
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
         cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key, value))
         conn.commit()
-        conn.close()
     except Exception:
         pass
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def is_minimize_to_tray_enabled() -> bool:

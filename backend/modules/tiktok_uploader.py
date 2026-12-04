@@ -208,6 +208,21 @@ def _clear_beforeunload_handlers(context) -> None:
             pass
 
 
+def _fail_if_captcha(page, gpm_profile_id: str):
+    """Return an upload failure when a captcha is still on screen. None means the page is clear."""
+    try:
+        from backend.modules.tiktok_captcha import try_solve_tiktok_captcha, CAPTCHA_FAIL_MESSAGE
+        if try_solve_tiktok_captcha(page):
+            return None
+        log_event("ERROR", f"[UPLOAD ABORT] {gpm_profile_id}: {CAPTCHA_FAIL_MESSAGE}")
+        return {"success": False, "error_type": "ACCOUNT_CHECKPOINT", "message": CAPTCHA_FAIL_MESSAGE}
+    except Exception as e_cap:
+        if "closed" in str(e_cap).lower() and getattr(tiktok_uploader, "_cancel_requested", False):
+            raise
+        logger.warning(f"Bỏ qua kiểm tra captcha trong upload vì lỗi: {e_cap}")
+        return None
+
+
 def _find_post_button(page):
     """Ưu tiên tuyệt đối selector độc lập ngôn ngữ data-e2e="post_video_button", chỉ fallback sang đa ngôn ngữ nếu không có."""
     try:
@@ -475,6 +490,7 @@ class TikTokUploader:
         from backend.modules.browser_adapters import browser_manager
         b_type = (browser_type or "auto").lower()
         if b_type == "auto":
+            conn_b = None
             try:
                 conn_b = get_connection()
                 cur_b = conn_b.cursor()
@@ -482,9 +498,11 @@ class TikTokUploader:
                 row_b = cur_b.fetchone()
                 if row_b and row_b["browser_type"]:
                     b_type = row_b["browser_type"].lower()
-                conn_b.close()
             except Exception:
                 pass
+            finally:
+                if conn_b is not None:
+                    conn_b.close()
 
         adapter = browser_manager.get_adapter(b_type) or browser_manager.get_adapter("gpm")
         self.active_adapter = adapter
@@ -549,10 +567,12 @@ class TikTokUploader:
                     try:
                         from backend.database import get_connection
                         _conn_inv = get_connection()
-                        _cur_inv = _conn_inv.cursor()
-                        _cur_inv.execute("SELECT value FROM settings WHERE key = 'INVISIBLE_BROWSER_AUTOMATION'")
-                        _row_inv = _cur_inv.fetchone()
-                        _conn_inv.close()
+                        try:
+                            _cur_inv = _conn_inv.cursor()
+                            _cur_inv.execute("SELECT value FROM settings WHERE key = 'INVISIBLE_BROWSER_AUTOMATION'")
+                            _row_inv = _cur_inv.fetchone()
+                        finally:
+                            _conn_inv.close()
                         _is_invisible = _row_inv["value"].lower() in ("true", "1", "yes") if _row_inv and _row_inv["value"] else True
                         _pages = context.pages or [context.new_page()]
                         if _pages:
@@ -578,10 +598,12 @@ class TikTokUploader:
                     try:
                         from backend.database import get_connection
                         conn_c = get_connection()
-                        cur_c = conn_c.cursor()
-                        cur_c.execute("SELECT country FROM gpm_profiles WHERE gpm_id = ?", (gpm_profile_id,))
-                        row_c = cur_c.fetchone()
-                        conn_c.close()
+                        try:
+                            cur_c = conn_c.cursor()
+                            cur_c.execute("SELECT country FROM gpm_profiles WHERE gpm_id = ?", (gpm_profile_id,))
+                            row_c = cur_c.fetchone()
+                        finally:
+                            conn_c.close()
                         if row_c and row_c["country"] and row_c["country"] != "NONE":
                             from backend.modules.proton_vpn_controller import proton_vpn_controller
                             log_event("INFO", f"Đang tự động kết nối Proton VPN sang {row_c['country']} cho profile {gpm_profile_id}...")
@@ -621,10 +643,12 @@ class TikTokUploader:
                         try:
                             from backend.modules.account_warmup import account_warmup
                             conn_w = get_connection()
-                            cur_w = conn_w.cursor()
-                            cur_w.execute("SELECT id FROM gpm_profiles WHERE gpm_id = ?", (gpm_profile_id,))
-                            p_row_w = cur_w.fetchone()
-                            conn_w.close()
+                            try:
+                                cur_w = conn_w.cursor()
+                                cur_w.execute("SELECT id FROM gpm_profiles WHERE gpm_id = ?", (gpm_profile_id,))
+                                p_row_w = cur_w.fetchone()
+                            finally:
+                                conn_w.close()
 
                             target_mins = warmup_minutes
                             if target_mins is None and p_row_w:
@@ -633,16 +657,31 @@ class TikTokUploader:
 
                             if target_mins and target_mins > 0:
                                 log_event("INFO", f"🌱 [PRE-UPLOAD WARMUP] Lướt feed làm ấm {target_mins:.1f} phút cho profile {gpm_profile_id} trước khi tải lên...")
-                                account_warmup.run_feed_warmup(page=page, duration_minutes=target_mins, gpm_profile_id=gpm_profile_id)
+                                warm_res = account_warmup.run_feed_warmup(page=page, duration_minutes=target_mins, gpm_profile_id=gpm_profile_id)
+                                if isinstance(warm_res, dict) and warm_res.get("captcha_failed"):
+                                    reason = warm_res.get("message") or "TikTok yêu cầu giải Captcha xác minh"
+                                    log_event("ERROR", f"[UPLOAD ABORT] {gpm_profile_id}: {reason}")
+                                    result = {"success": False, "error_type": "ACCOUNT_CHECKPOINT", "message": reason}
+                                    return result
                         except Exception as e_warm:
                             logger.warning(f"Lỗi khi chạy pre-upload warm-up: {e_warm}")
 
                     # 2. Điều hướng đến trang upload TikTok nếu chưa ở đó
+                    try:
+                        if page.is_closed() is True:
+                            page = context.new_page()
+                    except Exception:
+                        pass
                     current_url = page.url.lower()
                     upload_reached = "upload" in current_url
 
+                    if self._cancel_requested:
+                        return {"success": False, "cancelled": True, "message": "Đã dừng đăng video theo yêu cầu."}
+
                     if not upload_reached:
                         for url_try in TIKTOK_UPLOAD_URLS:
+                            if self._cancel_requested:
+                                return {"success": False, "cancelled": True, "message": "Đã dừng đăng video theo yêu cầu."}
                             try:
                                 log_event("INFO", f"Thử mở: {url_try}")
                                 page.goto(url_try, wait_until="domcontentloaded", timeout=60000)
@@ -652,6 +691,17 @@ class TikTokUploader:
                                     upload_reached = True
                                     break
                             except Exception as nav_err:
+                                if self._cancel_requested:
+                                    return {"success": False, "cancelled": True, "message": "Đã dừng đăng video theo yêu cầu."}
+                                # Nếu domcontentloaded chậm quá 60s nhưng DOM upload đã render sẵn trên trang thì dùng luôn
+                                try:
+                                    cur_u = (page.url or "").lower()
+                                    if ("tiktokstudio" in cur_u or "creator-center" in cur_u) and page.locator('input[type="file"], div[data-e2e="select_video_container"]').count() > 0:
+                                        log_event("INFO", f"Trang upload đã sẵn sàng DOM dù chờ domcontentloaded timeout: {page.url}")
+                                        upload_reached = True
+                                        break
+                                except Exception:
+                                    pass
                                 log_event("WARNING", f"Timeout với {url_try}: {nav_err}")
                                 continue
 
@@ -708,10 +758,14 @@ class TikTokUploader:
                         pass
 
                     # Tính toán timeout linh hoạt theo kích thước file video (tránh lỗi 30s timeout cho file 40MB+)
+                    if self._cancel_requested:
+                        return {"success": False, "cancelled": True, "message": "Đã dừng đăng video theo yêu cầu."}
                     file_size_mb = os.path.getsize(video_path) / (1024 * 1024) if os.path.exists(video_path) else 10
                     file_upload_timeout = max(90000, int(file_size_mb * 2500) + 40000)
                     log_event("INFO", f"Kích thước file: {file_size_mb:.1f}MB -> Thiết lập timeout nạp video: {file_upload_timeout // 1000}s")
 
+                    if self._cancel_requested:
+                        return {"success": False, "cancelled": True, "message": "Đã dừng đăng video theo yêu cầu."}
                     has_uploaded_video = page.locator(REPLACE_BTN_SELECTOR).count() > 0
                     file_input_set = False
 
@@ -871,7 +925,14 @@ class TikTokUploader:
                         # Chờ nút Đăng xuất hiện và sẵn sàng (upload video hoàn tất, không bị disabled)
                         log_event("INFO", "Đang chờ tiến trình tải video lên TikTok hoàn tất...")
                         post_ready = False
+                        captcha_blocked = None
                         for w in range(120):
+                            if self._cancel_requested:
+                                return {"success": False, "cancelled": True, "message": "Đã dừng đăng video theo yêu cầu."}
+                            if w % 5 == 0:
+                                captcha_blocked = _fail_if_captcha(page, gpm_profile_id)
+                                if captcha_blocked:
+                                    break
                             dismiss_tiktok_modals(page)
                             post_btn = _find_post_button(page)
                             if post_btn.count() > 0:
@@ -889,74 +950,100 @@ class TikTokUploader:
                                     pass
                             time.sleep(1)
 
-                        if not post_ready:
+                        if captcha_blocked:
+                            result = captcha_blocked
+                        elif not post_ready:
                             log_event("WARNING", "Hết thời gian chờ nhưng nút Đăng có thể vẫn đang xử lý, cố gắng click...")
 
                         try:
-                            if post_btn.count() > 0:
+                            if captcha_blocked:
+                                pass
+                            elif post_btn.count() > 0:
                                 post_btn.scroll_into_view_if_needed(timeout=3000)
                                 time.sleep(1)
-                                # Thực hiện click JS trực tiếp để bỏ qua hoàn toàn overlay react-joyride
-                                try:
-                                    post_btn.evaluate("el => el.click()")
-                                except Exception:
-                                    post_btn.click(timeout=5000)
-
-                                # Kiểm tra và tự động bấm xác nhận modal "Tiếp tục đăng?" / "Đăng ngay" (Post anyway) nếu có
-                                for _ in range(6):
-                                    time.sleep(0.8)
-                                    cur_u = page.url.lower()
-                                    if "tiktokstudio/content" in cur_u or "creator-center/content" in cur_u:
-                                        break  # TikTok đã đăng thành công và điều hướng ngay (không có popup)
-                                    try:
-                                        btn_post_now = _find_post_now_confirm_button(page)
-                                        if btn_post_now is not None:
-                                            log_event("INFO", "🎯 Phát hiện popup 'Tiếp tục đăng?' -> Đang tự động bấm xác nhận đăng ngay")
-                                            try:
-                                                btn_post_now.evaluate("el => el.click()")
-                                            except Exception:
-                                                btn_post_now.click()
-                                            time.sleep(2)
-                                            break
-                                    except Exception:
-                                        pass
-
-                                    try:
-                                        # Nếu TikTok báo "Đã xảy ra lỗi. Vui lòng thử lại sau. Thử lại"
-                                        btn_retry = page.locator('span:has-text("Thử lại"), button:has-text("Thử lại"), a:has-text("Thử lại")').first
-                                        if btn_retry.is_visible(timeout=500):
-                                            log_event("INFO", "Phát hiện thông báo 'Thử lại' từ TikTok Studio -> Đang bấm thử lại...")
-                                            btn_retry.click()
-                                            time.sleep(2)
-                                            post_btn.click(timeout=3000)
-                                    except Exception:
-                                        pass
-
-                                # Chờ điều hướng hoặc thông báo đăng thành công
-                                time.sleep(5)
-                                cur_u = page.url.lower()
-                                if "tiktokstudio/content" in cur_u or "creator-center/content" in cur_u or not post_btn.is_visible():
-                                    log_event("INFO", f"✅ Đã đăng video thành công lên TikTok Studio - Profile {gpm_profile_id}")
-                                    result = {"success": True, "message": "Video đã được đăng lên TikTok thành công"}
+                                blocked = _fail_if_captcha(page, gpm_profile_id)
+                                if blocked:
+                                    result = blocked
                                 else:
-                                    log_event("INFO", f"✅ Đã gửi lệnh đăng video - Profile {gpm_profile_id}")
-                                    result = {"success": True, "message": "Video đã được đăng lên TikTok thành công"}
+                                    # Thực hiện click JS trực tiếp để bỏ qua hoàn toàn overlay react-joyride
+                                    try:
+                                        post_btn.evaluate("el => el.click()")
+                                    except Exception:
+                                        post_btn.click(timeout=5000)
 
-                                # Tự động cập nhật chỉ số (Username & Followers) ngay trong phiên làm việc
-                                try:
-                                    from backend.modules.tiktok_tracker import tiktok_tracker
-                                    from backend.modules.metrics_tracker import metrics_tracker
-                                    stats = tiktok_tracker.extract_metrics_from_page(page)
-                                    if stats.get("is_logged_in") and stats.get("username"):
-                                        metrics_tracker.update_profile_stats(
-                                            gpm_id=gpm_profile_id,
-                                            followers=stats.get("followers", 0),
-                                            total_views=0,
-                                            username=stats.get("username") or ""
-                                        )
-                                        log_event("INFO", f"Tự động cập nhật chỉ số sau khi đăng bài: @{stats.get('username')} ({stats.get('followers')} followers)")
-                                except Exception as st_err:
-                                    log_event("WARNING", f"Lỗi cập nhật stats sau upload: {st_err}")
+                                    # Kiểm tra và tự động bấm xác nhận modal "Tiếp tục đăng?" / "Đăng ngay" (Post anyway) nếu có
+                                    captcha_cleared = True
+                                    for _ in range(6):
+                                        time.sleep(0.8)
+                                        blocked = _fail_if_captcha(page, gpm_profile_id)
+                                        if blocked:
+                                            captcha_cleared = False
+                                            result = blocked
+                                            break
+                                        cur_u = page.url.lower()
+                                        if "tiktokstudio/content" in cur_u or "creator-center/content" in cur_u:
+                                            break  # TikTok đã đăng thành công và điều hướng ngay (không có popup)
+                                        try:
+                                            btn_post_now = _find_post_now_confirm_button(page)
+                                            if btn_post_now is not None:
+                                                log_event("INFO", "🎯 Phát hiện popup 'Tiếp tục đăng?' -> Đang tự động bấm xác nhận đăng ngay")
+                                                try:
+                                                    btn_post_now.evaluate("el => el.click()")
+                                                except Exception:
+                                                    btn_post_now.click()
+                                                time.sleep(2)
+                                                break
+                                        except Exception:
+                                            pass
+
+                                        try:
+                                            # Nếu TikTok báo "Đã xảy ra lỗi. Vui lòng thử lại sau. Thử lại"
+                                            btn_retry = page.locator('span:has-text("Thử lại"), button:has-text("Thử lại"), a:has-text("Thử lại")').first
+                                            if btn_retry.is_visible(timeout=500):
+                                                log_event("INFO", "Phát hiện thông báo 'Thử lại' từ TikTok Studio -> Đang bấm thử lại...")
+                                                btn_retry.click()
+                                                time.sleep(2)
+                                                post_btn.click(timeout=3000)
+                                        except Exception:
+                                            pass
+
+                                    if not captcha_cleared:
+                                        result = result if result.get("success") is False else {
+                                            "success": False,
+                                            "error_type": "ACCOUNT_CHECKPOINT",
+                                            "message": "TikTok yêu cầu giải Captcha xác minh",
+                                        }
+                                    else:
+                                        # Chờ điều hướng hoặc thông báo đăng thành công
+                                        time.sleep(5)
+                                        blocked = _fail_if_captcha(page, gpm_profile_id)
+                                        if blocked:
+                                            result = blocked
+                                        else:
+                                            cur_u = page.url.lower()
+                                            if "tiktokstudio/content" in cur_u or "creator-center/content" in cur_u or not post_btn.is_visible():
+                                                log_event("INFO", f"✅ Đã đăng video thành công lên TikTok Studio - Profile {gpm_profile_id}")
+                                                result = {"success": True, "message": "Video đã được đăng lên TikTok thành công"}
+                                            else:
+                                                log_event("INFO", f"✅ Đã gửi lệnh đăng video - Profile {gpm_profile_id}")
+                                                result = {"success": True, "message": "Video đã được đăng lên TikTok thành công"}
+
+                                    # Tự động cập nhật chỉ số (Username & Followers) ngay trong phiên làm việc
+                                    if result.get("success"):
+                                        try:
+                                            from backend.modules.tiktok_tracker import tiktok_tracker
+                                            from backend.modules.metrics_tracker import metrics_tracker
+                                            stats = tiktok_tracker.extract_metrics_from_page(page)
+                                            if stats.get("is_logged_in") and stats.get("username"):
+                                                metrics_tracker.update_profile_stats(
+                                                    gpm_id=gpm_profile_id,
+                                                    followers=stats.get("followers", 0),
+                                                    total_views=0,
+                                                    username=stats.get("username") or ""
+                                                )
+                                                log_event("INFO", f"Tự động cập nhật chỉ số sau khi đăng bài: @{stats.get('username')} ({stats.get('followers')} followers)")
+                                        except Exception as st_err:
+                                            log_event("WARNING", f"Lỗi cập nhật stats sau upload: {st_err}")
                             else:
                                 result = {"success": False, "message": "Không tìm thấy nút Đăng"}
                         except Exception as post_err:
@@ -970,9 +1057,13 @@ class TikTokUploader:
                         _safe_close_browser(browser, context, _cdp, _win, _is_invisible, gpm_profile_id)
                         _browser_closed = True
         except Exception as e:
-            logger.exception(f"Lỗi Playwright upload profile {gpm_profile_id}: {e}")
-            log_event("ERROR", f"Lỗi Playwright upload profile {gpm_profile_id}: {str(e)}")
-            result = {"success": False, "message": str(e)}
+            if self._cancel_requested:
+                log_event("WARNING", f"🛑 Đã dừng upload profile {gpm_profile_id} theo yêu cầu người dùng.")
+                result = {"success": False, "cancelled": True, "message": "Đã dừng đăng video theo yêu cầu."}
+            else:
+                logger.exception(f"Lỗi Playwright upload profile {gpm_profile_id}: {e}")
+                log_event("ERROR", f"Lỗi Playwright upload profile {gpm_profile_id}: {str(e)}")
+                result = {"success": False, "message": str(e)}
         finally:
             with self._profiles_lock:
                 self.active_profiles.pop(gpm_profile_id, None)

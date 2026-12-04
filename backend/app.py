@@ -8,7 +8,7 @@ import threading
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, Any, List, Optional
-from fastapi import FastAPI, BackgroundTasks, HTTPException, UploadFile, File, Form
+from fastapi import FastAPI, BackgroundTasks, HTTPException, UploadFile, File, Form, Body
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse, HTMLResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -440,6 +440,7 @@ class SaveApiKeysRequest(BaseModel):
     follower_threshold_youtube: Optional[int] = None
     follower_threshold_facebook: Optional[int] = None
     invisible_browser_automation: Optional[bool] = True
+    omocaptcha_api_key: Optional[str] = None
 
 class UIPreferencesRequest(BaseModel):
     language: Optional[str] = None
@@ -578,109 +579,129 @@ class TriggerCleanupRequest(BaseModel):
 def get_system_active_issues():
     """Tổng hợp toàn bộ các cảnh báo và vấn đề đang xảy ra trên toàn hệ thống để hiển thị lên UI"""
     issues = []
+    profile_issue_count = 0
+    critical_profile_count = 0
     try:
         conn = get_connection()
-        cursor = conn.cursor()
-
-        # 1. Tài khoản bị Banned / Restricted / Checkpoint / Chưa đăng nhập / Chết Proxy
-        cursor.execute("""
-            SELECT gpm_id, name, tiktok_username, status, status_reason, last_checked
-            FROM gpm_profiles
-            WHERE status IS NOT NULL AND status NOT IN ('active', 'paused', '')
-        """)
-        for row in cursor.fetchall():
-            st = (row["status"] or "unknown").lower()
-            title_map = {
-                "banned": "Tài khoản TikTok bị CẤM (Banned)",
-                "restricted": "Tài khoản TikTok bị HẠN CHẾ",
-                "checkpoint": "TikTok yêu cầu Captcha xác minh",
-                "unlogged": "Tài khoản chưa đăng nhập hoặc hết phiên",
-                "proxy_dead": "Proxy của Profile bị lỗi / chết"
-            }
-            severity = "error" if st in ("banned", "proxy_dead") else "warning"
-            issues.append({
-                "id": f"gpm_{row['gpm_id']}",
-                "category": "tiktok_account",
-                "severity": severity,
-                "title": title_map.get(st, f"Vấn đề tài khoản ({st.upper()})"),
-                "target": f"Profile: {row['name']} (@{row['tiktok_username'] or 'N/A'})",
-                "message": row["status_reason"] or f"Trạng thái tài khoản hiện tại: {st.upper()}",
-                "action": "open_gpm",
-                "time": row["last_checked"] or "Vừa xong"
-            })
-
-        # 2. Lỗi tải video từ YouTube hoặc lỗi Render
-        cursor.execute("""
-            SELECT yt_video_id, title, original_url, status, error_message, created_at
-            FROM videos
-            WHERE status = 'error'
-            ORDER BY id DESC LIMIT 12
-        """)
-        for row in cursor.fetchall():
-            err_msg = row["error_message"] or "Lỗi không xác định khi tải/render video"
-            issues.append({
-                "id": f"vid_{row['yt_video_id']}",
-                "category": "video_error",
-                "severity": "warning",
-                "title": "Lỗi Tải / Render Video",
-                "target": row["title"] or f"Video ID: {row['yt_video_id']}",
-                "message": err_msg,
-                "action": "retry_video",
-                "time": row["created_at"] or "Gần đây"
-            })
-
-        # 3. Lỗi đăng bài TikTok (Upload Tasks Failed)
-        cursor.execute("""
-            SELECT ut.id, ut.title, ut.error_message, ut.created_at, gp.name as profile_name
-            FROM upload_tasks ut
-            LEFT JOIN gpm_profiles gp ON ut.gpm_profile_id = gp.id
-            WHERE ut.status = 'failed'
-            ORDER BY ut.id DESC LIMIT 10
-        """)
-        for row in cursor.fetchall():
-            issues.append({
-                "id": f"upload_{row['id']}",
-                "category": "upload_failure",
-                "severity": "error",
-                "title": "Tác vụ đăng TikTok thất bại",
-                "target": f"{row['title']} (GPM: {row['profile_name'] or 'N/A'})",
-                "message": row["error_message"] or "Lỗi khi upload lên TikTok",
-                "action": "retry_upload",
-                "time": row["created_at"] or "Gần đây"
-            })
-
-        # 4. Lỗi gọi AI Models (Quota, Rate Limit 429, Invalid Key 401) trong 24h
         try:
+            cursor = conn.cursor()
+
+            # 1. Tài khoản bị Banned / Restricted / Checkpoint / Chưa đăng nhập / Chết Proxy
+            # Poll này chạy mỗi 8 giây. Chỉ kéo một trang mẫu; badge dùng COUNT thật.
             cursor.execute("""
-                SELECT id, provider, model, task, error_message, created_at
-                FROM ai_usage_logs
-                WHERE status = 'error' AND datetime(created_at, 'localtime') >= datetime('now', '-24 hours', 'localtime')
-                ORDER BY id DESC LIMIT 8
+                SELECT COUNT(*) FROM gpm_profiles
+                WHERE status IS NOT NULL AND status NOT IN ('active', 'paused', '')
+            """)
+            profile_issue_count = int(cursor.fetchone()[0] or 0)
+            cursor.execute("""
+                SELECT COUNT(*) FROM gpm_profiles
+                WHERE lower(COALESCE(status, '')) IN ('banned', 'proxy_dead')
+            """)
+            critical_profile_count = int(cursor.fetchone()[0] or 0)
+            cursor.execute("""
+                SELECT gpm_id, name, tiktok_username, status, status_reason, last_checked
+                FROM gpm_profiles
+                WHERE status IS NOT NULL AND status NOT IN ('active', 'paused', '')
+                ORDER BY last_checked DESC
+                LIMIT 24
             """)
             for row in cursor.fetchall():
-                err_m = row["error_message"] or "Lỗi gọi AI Model"
-                sev = "error" if any(k in err_m.lower() for k in ("429", "401", "quota", "key")) else "warning"
+                st = (row["status"] or "unknown").lower()
+                title_map = {
+                    "banned": "Tài khoản TikTok bị CẤM (Banned)",
+                    "restricted": "Tài khoản TikTok bị HẠN CHẾ",
+                    "checkpoint": "TikTok yêu cầu Captcha xác minh",
+                    "unlogged": "Tài khoản chưa đăng nhập hoặc hết phiên",
+                    "proxy_dead": "Proxy của Profile bị lỗi / chết"
+                }
+                severity = "error" if st in ("banned", "proxy_dead") else "warning"
                 issues.append({
-                    "id": f"ai_{row['id']}",
-                    "category": "ai_limit",
-                    "severity": sev,
-                    "title": f"Lỗi AI {row['provider']} ({row['model']})",
-                    "target": f"Nhiệm vụ: {row['task']}",
-                    "message": err_m,
-                    "action": "check_ai_settings",
+                    "id": f"gpm_{row['gpm_id']}",
+                    "category": "tiktok_account",
+                    "severity": severity,
+                    "title": title_map.get(st, f"Vấn đề tài khoản ({st.upper()})"),
+                    "target": f"Profile: {row['name']} (@{row['tiktok_username'] or 'N/A'})",
+                    "message": row["status_reason"] or f"Trạng thái tài khoản hiện tại: {st.upper()}",
+                    "action": "open_gpm",
+                    "time": row["last_checked"] or "Vừa xong"
+                })
+
+            # 2. Lỗi tải video từ YouTube hoặc lỗi Render
+            cursor.execute("""
+                SELECT yt_video_id, title, original_url, status, error_message, created_at
+                FROM videos
+                WHERE status = 'error'
+                ORDER BY id DESC LIMIT 12
+            """)
+            for row in cursor.fetchall():
+                err_msg = row["error_message"] or "Lỗi không xác định khi tải/render video"
+                issues.append({
+                    "id": f"vid_{row['yt_video_id']}",
+                    "category": "video_error",
+                    "severity": "warning",
+                    "title": "Lỗi Tải / Render Video",
+                    "target": row["title"] or f"Video ID: {row['yt_video_id']}",
+                    "message": err_msg,
+                    "action": "retry_video",
                     "time": row["created_at"] or "Gần đây"
                 })
-        except Exception:
-            pass
 
-        conn.close()
+            # 3. Lỗi đăng bài TikTok (Upload Tasks Failed)
+            cursor.execute("""
+                SELECT ut.id, ut.title, ut.error_message, ut.created_at, gp.name as profile_name
+                FROM upload_tasks ut
+                LEFT JOIN gpm_profiles gp ON ut.gpm_profile_id = gp.id
+                WHERE ut.status = 'failed'
+                ORDER BY ut.id DESC LIMIT 10
+            """)
+            for row in cursor.fetchall():
+                issues.append({
+                    "id": f"upload_{row['id']}",
+                    "category": "upload_failure",
+                    "severity": "error",
+                    "title": "Tác vụ đăng TikTok thất bại",
+                    "target": f"{row['title']} (GPM: {row['profile_name'] or 'N/A'})",
+                    "message": row["error_message"] or "Lỗi khi upload lên TikTok",
+                    "action": "retry_upload",
+                    "time": row["created_at"] or "Gần đây"
+                })
+
+            # 4. Lỗi gọi AI Models (Quota, Rate Limit 429, Invalid Key 401) trong 24h
+            try:
+                cursor.execute("""
+                    SELECT id, provider, model, task, error_message, created_at
+                    FROM ai_usage_logs
+                    WHERE status = 'error' AND datetime(created_at, 'localtime') >= datetime('now', '-24 hours', 'localtime')
+                    ORDER BY id DESC LIMIT 8
+                """)
+                for row in cursor.fetchall():
+                    err_m = row["error_message"] or "Lỗi gọi AI Model"
+                    sev = "error" if any(k in err_m.lower() for k in ("429", "401", "quota", "key")) else "warning"
+                    issues.append({
+                        "id": f"ai_{row['id']}",
+                        "category": "ai_limit",
+                        "severity": sev,
+                        "title": f"Lỗi AI {row['provider']} ({row['model']})",
+                        "target": f"Nhiệm vụ: {row['task']}",
+                        "message": err_m,
+                        "action": "check_ai_settings",
+                        "time": row["created_at"] or "Gần đây"
+                    })
+            except Exception:
+                pass
+
+            conn.close()
+        finally:
+            conn.close()
     except Exception as e:
         logger.error(f"Lỗi truy vấn active issues: {e}")
 
 
+    shown_profiles = sum(1 for i in issues if i.get("category") == "tiktok_account")
+    hidden_profiles = max(0, profile_issue_count - shown_profiles)
     return {
-        "total_count": len(issues),
-        "has_critical": any(i["severity"] == "error" for i in issues),
+        "total_count": len(issues) + hidden_profiles,
+        "has_critical": critical_profile_count > 0 or any(i["severity"] == "error" for i in issues),
         "issues": issues
     }
 
@@ -693,38 +714,62 @@ def get_health():
         "timestamp": time.time()
     }
 
+_gpm_health_cache = {"ts": 0.0, "data": None}
+_gpm_health_lock = threading.Lock()
+
+
+def _cached_gpm_health():
+    """Dashboard polls this every 8s. One slow GPM call must not stack on every click."""
+    now = time.time()
+    cached = _gpm_health_cache["data"]
+    if cached is not None and (now - _gpm_health_cache["ts"]) < 20:
+        return cached
+    if not _gpm_health_lock.acquire(blocking=False):
+        return cached or {"running": False, "profile_count": 0, "message": "Đang kiểm tra GPM..."}
+    try:
+        data = gpm_client.check_health()
+        _gpm_health_cache["ts"] = time.time()
+        _gpm_health_cache["data"] = data
+        return data
+    finally:
+        _gpm_health_lock.release()
+
+
 @app.get("/api/dashboard/stats")
 def get_dashboard_stats():
     conn = get_connection()
-    cursor = conn.cursor()
+    try:
+        cursor = conn.cursor()
     
-    cursor.execute("SELECT COUNT(*) FROM channels")
-    total_channels = cursor.fetchone()[0]
+        cursor.execute("SELECT COUNT(*) FROM channels")
+        total_channels = cursor.fetchone()[0]
 
-    cursor.execute("SELECT COUNT(*) FROM videos")
-    total_videos = cursor.fetchone()[0]
+        cursor.execute("SELECT COUNT(*) FROM videos")
+        total_videos = cursor.fetchone()[0]
 
-    cursor.execute("SELECT COUNT(*) FROM gpm_profiles")
-    total_profiles = cursor.fetchone()[0]
+        cursor.execute("SELECT COUNT(*) FROM gpm_profiles")
+        total_profiles = cursor.fetchone()[0]
 
-    cursor.execute("SELECT COUNT(*) FROM gpm_profiles WHERE eligible_10k = 1")
-    eligible_10k = cursor.fetchone()[0]
+        cursor.execute("SELECT COUNT(*) FROM gpm_profiles WHERE eligible_10k = 1")
+        eligible_10k = cursor.fetchone()[0]
 
-    cursor.execute("SELECT * FROM system_logs ORDER BY id DESC LIMIT 20")
-    logs = [dict(r) for r in cursor.fetchall()]
-    for l in logs:
-        ca = l.get("created_at") or ""
-        if ca.startswith("2026-11-30 01:"):
-            try:
-                from datetime import datetime, timedelta
-                dt = datetime.strptime(ca[:19], "%Y-%m-%d %H:%M:%S") + timedelta(hours=7)
-                l["created_at"] = dt.strftime("%Y-%m-%d %H:%M:%S")
-            except Exception:
-                pass
+        cursor.execute("SELECT * FROM system_logs ORDER BY id DESC LIMIT 20")
+        logs = [dict(r) for r in cursor.fetchall()]
+        for l in logs:
+            ca = l.get("created_at") or ""
+            if ca.startswith("2026-11-30 01:"):
+                try:
+                    from datetime import datetime, timedelta
+                    dt = datetime.strptime(ca[:19], "%Y-%m-%d %H:%M:%S") + timedelta(hours=7)
+                    l["created_at"] = dt.strftime("%Y-%m-%d %H:%M:%S")
+                except Exception:
+                    pass
 
-    conn.close()
+        conn.close()
+    finally:
+        conn.close()
 
-    gpm_status = gpm_client.check_health()
+    gpm_status = _cached_gpm_health()
     active_issues = get_system_active_issues()
 
     return {
@@ -827,19 +872,25 @@ def sync_gpm_profiles():
 
         # Tự động đồng bộ Proxy đã lưu trong ClipFlow sang ứng dụng GPMLogin (chỉ gọi API cho profile bị lệch proxy)
         try:
-            from backend.modules.wireproxy_manager import wireproxy_manager
+            from backend.modules.proxy_pool import proxy_pool_manager
             from backend.modules.gpm_client import to_gpm_proxy_format
             conn_proxy = get_connection()
-            cur_proxy = conn_proxy.cursor()
-            cur_proxy.execute("SELECT gpm_id, country, raw_proxy FROM gpm_profiles WHERE country != '' AND country != 'NONE'")
-            proxy_profiles = cur_proxy.fetchall()
-            conn_proxy.close()
+            try:
+                cur_proxy = conn_proxy.cursor()
+                cur_proxy.execute("SELECT gpm_id, country, raw_proxy FROM gpm_profiles WHERE country != '' AND country != 'NONE'")
+                proxy_profiles = cur_proxy.fetchall()
+                conn_proxy.close()
+            finally:
+                conn_proxy.close()
 
             proxy_sync_tasks = []
             for pp in proxy_profiles:
                 gid = pp["gpm_id"]
                 cntry = (pp["country"] or "").upper()
-                desired_proxy = pp["raw_proxy"] or wireproxy_manager.get_proxy_for_country(cntry)
+                desired_proxy = pp["raw_proxy"]
+                if not desired_proxy:
+                    item = proxy_pool_manager.get_proxy_for_country(cntry)
+                    desired_proxy = item.raw_proxy_url if item else ""
                 if desired_proxy:
                     desired_gpm = to_gpm_proxy_format(desired_proxy)
                     if live_proxy_map.get(gid, "") != desired_gpm:
@@ -871,7 +922,7 @@ def sync_gpm_profiles():
                                     metrics_tracker.update_profile_stats(
                                         gpm_id=pid,
                                         followers=res.get("followers", 0),
-                                        total_views=res.get("views_7d", 0),
+                                        total_views=res.get("views_30d") if res.get("views_30d") is not None else res.get("views_7d", 0),
                                         username=res.get("username") or "",
                                         nickname=res.get("nickname") or "",
                                         tiktok_uid=res.get("tiktok_uid") or res.get("user_id") or "",
@@ -879,30 +930,33 @@ def sync_gpm_profiles():
                                     )
                                 else:
                                     conn_p = get_connection()
-                                    cur_p = conn_p.cursor()
-                                    cur_p.execute("""
-                                        UPDATE gpm_profiles SET
-                                            platform = ?,
-                                            channel_handle = COALESCE(NULLIF(?, ''), channel_handle),
-                                            fb_page_id = COALESCE(NULLIF(?, ''), fb_page_id),
-                                            tiktok_username = COALESCE(NULLIF(?, ''), tiktok_username),
-                                            tiktok_nickname = COALESCE(NULLIF(?, ''), tiktok_nickname),
-                                            tiktok_uid = COALESCE(NULLIF(?, ''), tiktok_uid),
-                                            status = 'active',
-                                            status_reason = ?
-                                        WHERE gpm_id = ?
-                                    """, (
-                                        plat,
-                                        res.get("channel_handle") or (res.get("username") if plat == 'youtube' else ''),
-                                        res.get("fb_page_id") or (res.get("username") if plat == 'facebook' else ''),
-                                        res.get("username") or "",
-                                        res.get("nickname") or "",
-                                        res.get("user_id") or "",
-                                        res.get("message") or "Đã kết nối phiên đăng nhập",
-                                        pid
-                                    ))
-                                    conn_p.commit()
-                                    conn_p.close()
+                                    try:
+                                        cur_p = conn_p.cursor()
+                                        cur_p.execute("""
+                                            UPDATE gpm_profiles SET
+                                                platform = ?,
+                                                channel_handle = COALESCE(NULLIF(?, ''), channel_handle),
+                                                fb_page_id = COALESCE(NULLIF(?, ''), fb_page_id),
+                                                tiktok_username = COALESCE(NULLIF(?, ''), tiktok_username),
+                                                tiktok_nickname = COALESCE(NULLIF(?, ''), tiktok_nickname),
+                                                tiktok_uid = COALESCE(NULLIF(?, ''), tiktok_uid),
+                                                status = 'active',
+                                                status_reason = ?
+                                            WHERE gpm_id = ?
+                                        """, (
+                                            plat,
+                                            res.get("channel_handle") or (res.get("username") if plat == 'youtube' else ''),
+                                            res.get("fb_page_id") or (res.get("username") if plat == 'facebook' else ''),
+                                            res.get("username") or "",
+                                            res.get("nickname") or "",
+                                            res.get("user_id") or "",
+                                            res.get("message") or "Đã kết nối phiên đăng nhập",
+                                            pid
+                                        ))
+                                        conn_p.commit()
+                                        conn_p.close()
+                                    finally:
+                                        conn_p.close()
                                     try:
                                         from backend.modules.gpm_profile_reader import sync_profile_channels
                                         sync_profile_channels(pid)
@@ -975,155 +1029,158 @@ def _normalize_profile_flop_fields(profile: Dict[str, Any]) -> None:
 @app.get("/api/gpm/profiles")
 def list_gpm_profiles():
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM gpm_profiles ORDER BY followers_count DESC, id DESC")
-    rows = [dict(r) for r in cursor.fetchall()]
-    # Không giới hạn số lượng tài khoản hiển thị (Hỗ trợ 1.000+ profiles)
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM gpm_profiles ORDER BY followers_count DESC, id DESC")
+        rows = [dict(r) for r in cursor.fetchall()]
+        # Không giới hạn số lượng tài khoản hiển thị (Hỗ trợ 1.000+ profiles)
     
-    try:
-        cursor.execute("SELECT * FROM profile_channels ORDER BY is_default DESC, id ASC")
-        ch_rows = [dict(r) for r in cursor.fetchall()]
-        ch_by_gpm = {}
-        for ch in ch_rows:
-            ch_by_gpm.setdefault(ch["gpm_id"], []).append(ch)
-        for r in rows:
-            r["channels"] = ch_by_gpm.get(r["gpm_id"], [])
-    except Exception:
-        for r in rows:
-            r["channels"] = []
-
-    # Thống kê video: ưu tiên profile_videos, fallback upload_tasks
-    try:
-        cursor.execute("""
-            SELECT gpm_profile_id,
-                   COUNT(*) as total_posts,
-                   COALESCE(SUM(views_count), 0) as sum_views,
-                   COALESCE(AVG(views_count), 0) as avg_views,
-                   COALESCE(MAX(views_count), 0) as max_views
-            FROM profile_videos
-            WHERE video_status = 'published'
-            GROUP BY gpm_profile_id
-        """)
-        pv_stats = {r["gpm_profile_id"]: dict(r) for r in cursor.fetchall()}
-    except Exception:
-        pv_stats = {}
-
-    try:
-        cursor.execute("""
-            SELECT gpm_profile_id,
-                   COUNT(*) as total_posts,
-                   COALESCE(SUM(views_count), 0) as sum_views,
-                   COALESCE(AVG(views_count), 0) as avg_views,
-                   COALESCE(MAX(views_count), 0) as max_views
-            FROM upload_tasks
-            WHERE status = 'completed' AND gpm_profile_id IS NOT NULL
-            GROUP BY gpm_profile_id
-        """)
-        ut_stats = {r["gpm_profile_id"]: dict(r) for r in cursor.fetchall()}
-    except Exception:
-        ut_stats = {}
-
-    # Ánh xạ Campaign vào từng profile
-    camp_by_profile_id = {}
-    try:
-        cursor.execute("SELECT id, name, gpm_profile_id, gpm_profile_ids, is_active FROM campaigns ORDER BY id DESC")
-        for c in cursor.fetchall():
-            c_dict = dict(c)
-            c_name = c_dict.get("name") or f"Chiến dịch #{c_dict.get('id')}"
-            c_id = c_dict.get("id")
-            p_ids = set()
-            if c_dict.get("gpm_profile_id"):
-                p_ids.add(str(c_dict["gpm_profile_id"]))
-            if c_dict.get("gpm_profile_ids"):
-                try:
-                    loaded = json.loads(c_dict["gpm_profile_ids"])
-                    if isinstance(loaded, list):
-                        for x in loaded:
-                            p_ids.add(str(x))
-                except Exception:
-                    pass
-            for pid_key in p_ids:
-                camp_by_profile_id.setdefault(pid_key, []).append({
-                    "id": c_id,
-                    "name": c_name,
-                    "is_active": c_dict.get("is_active", 1)
-                })
-    except Exception:
-        pass
-    finally:
-        conn.close()
-
-    # Nhóm: Phục hồi và ánh xạ tên nhóm từ GPM API nếu group_name chưa có hoặc là UUID
-    group_map = {}
-    try:
-        from backend.modules.gpm_client import gpm_client
-        group_map = gpm_client.list_groups()
-    except Exception:
-        pass
-
-    group_name_updates = []
-    for r in rows:
-        pid = r.get("id")
-        p_stat = pv_stats.get(pid) or ut_stats.get(pid, {})
-        r["total_posts"] = p_stat.get("total_posts", 0)
-        r["avg_views"] = round(p_stat.get("avg_views", 0.0), 1)
-        r["max_views"] = p_stat.get("max_views", 0)
-
-        # Đọc trực tiếp từ DB (Write path đã tính toán chuẩn xác và lưu lại)
-        _normalize_profile_flop_fields(r)
-
-        # Campaign info
-        matched_camps = camp_by_profile_id.get(str(pid), []) + camp_by_profile_id.get(str(r.get("gpm_id", "")), [])
-        seen_cid = set()
-        camps = []
-        for c in matched_camps:
-            if c["id"] not in seen_cid:
-                seen_cid.add(c["id"])
-                camps.append(c)
-        r["campaigns"] = camps
-        r["campaign_names"] = [c["name"] for c in camps]
-        manual_camp = (r.get("campaign") or "").strip()
-        if manual_camp and manual_camp not in r["campaign_names"]:
-            r["campaign_names"].append(manual_camp)
-        r["campaign_name"] = ", ".join(r["campaign_names"]) if r["campaign_names"] else manual_camp
-
-        # Group Name & Total Views normalized (Ưu tiên hiển thị Group Name chuẩn, không hiển thị raw UUID)
-        raw_gid = (r.get("group_id") or "").strip()
-        raw_gname = (r.get("group_name") or "").strip()
-        is_uuid_name = bool(re.match(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", raw_gname, re.I))
-        
-        final_gname = ""
-        if raw_gname and not is_uuid_name:
-            final_gname = raw_gname
-        elif raw_gid and raw_gid in group_map:
-            final_gname = group_map[raw_gid]
-        elif raw_gname and raw_gname in group_map:
-            final_gname = group_map[raw_gname]
-        elif raw_gid:
-            final_gname = "Default group"
-
-        r["group_name"] = final_gname
-        r["total_views"] = int(r.get("total_views") or 0)
-        r["views_7d"] = r["total_views"]
-
-        if final_gname and (not raw_gname or is_uuid_name):
-            group_name_updates.append((final_gname, r.get("gpm_id")))
-
-    if group_name_updates:
-        w_conn = None
         try:
-            w_conn = get_connection()
-            w_cur = w_conn.cursor()
-            w_cur.executemany("UPDATE gpm_profiles SET group_name = ? WHERE gpm_id = ?", group_name_updates)
-            w_conn.commit()
+            cursor.execute("SELECT * FROM profile_channels ORDER BY is_default DESC, id ASC")
+            ch_rows = [dict(r) for r in cursor.fetchall()]
+            ch_by_gpm = {}
+            for ch in ch_rows:
+                ch_by_gpm.setdefault(ch["gpm_id"], []).append(ch)
+            for r in rows:
+                r["channels"] = ch_by_gpm.get(r["gpm_id"], [])
+        except Exception:
+            for r in rows:
+                r["channels"] = []
+
+        # Thống kê video: ưu tiên profile_videos, fallback upload_tasks
+        try:
+            cursor.execute("""
+                SELECT gpm_profile_id,
+                       COUNT(*) as total_posts,
+                       COALESCE(SUM(views_count), 0) as sum_views,
+                       COALESCE(AVG(views_count), 0) as avg_views,
+                       COALESCE(MAX(views_count), 0) as max_views
+                FROM profile_videos
+                WHERE video_status = 'published'
+                GROUP BY gpm_profile_id
+            """)
+            pv_stats = {r["gpm_profile_id"]: dict(r) for r in cursor.fetchall()}
+        except Exception:
+            pv_stats = {}
+
+        try:
+            cursor.execute("""
+                SELECT gpm_profile_id,
+                       COUNT(*) as total_posts,
+                       COALESCE(SUM(views_count), 0) as sum_views,
+                       COALESCE(AVG(views_count), 0) as avg_views,
+                       COALESCE(MAX(views_count), 0) as max_views
+                FROM upload_tasks
+                WHERE status = 'completed' AND gpm_profile_id IS NOT NULL
+                GROUP BY gpm_profile_id
+            """)
+            ut_stats = {r["gpm_profile_id"]: dict(r) for r in cursor.fetchall()}
+        except Exception:
+            ut_stats = {}
+
+        # Ánh xạ Campaign vào từng profile
+        camp_by_profile_id = {}
+        try:
+            cursor.execute("SELECT id, name, gpm_profile_id, gpm_profile_ids, is_active FROM campaigns ORDER BY id DESC")
+            for c in cursor.fetchall():
+                c_dict = dict(c)
+                c_name = c_dict.get("name") or f"Chiến dịch #{c_dict.get('id')}"
+                c_id = c_dict.get("id")
+                p_ids = set()
+                if c_dict.get("gpm_profile_id"):
+                    p_ids.add(str(c_dict["gpm_profile_id"]))
+                if c_dict.get("gpm_profile_ids"):
+                    try:
+                        loaded = json.loads(c_dict["gpm_profile_ids"])
+                        if isinstance(loaded, list):
+                            for x in loaded:
+                                p_ids.add(str(x))
+                    except Exception:
+                        pass
+                for pid_key in p_ids:
+                    camp_by_profile_id.setdefault(pid_key, []).append({
+                        "id": c_id,
+                        "name": c_name,
+                        "is_active": c_dict.get("is_active", 1)
+                    })
         except Exception:
             pass
         finally:
-            if w_conn is not None:
-                try:
-                    w_conn.close()
-                except Exception:
-                    pass
+            conn.close()
+
+        # Nhóm: Phục hồi và ánh xạ tên nhóm từ GPM API nếu group_name chưa có hoặc là UUID
+        group_map = {}
+        try:
+            from backend.modules.gpm_client import gpm_client
+            group_map = gpm_client.list_groups()
+        except Exception:
+            pass
+
+        group_name_updates = []
+        for r in rows:
+            pid = r.get("id")
+            p_stat = pv_stats.get(pid) or ut_stats.get(pid, {})
+            r["total_posts"] = p_stat.get("total_posts", 0)
+            r["avg_views"] = round(p_stat.get("avg_views", 0.0), 1)
+            r["max_views"] = p_stat.get("max_views", 0)
+
+            # Đọc trực tiếp từ DB (Write path đã tính toán chuẩn xác và lưu lại)
+            _normalize_profile_flop_fields(r)
+
+            # Campaign info
+            matched_camps = camp_by_profile_id.get(str(pid), []) + camp_by_profile_id.get(str(r.get("gpm_id", "")), [])
+            seen_cid = set()
+            camps = []
+            for c in matched_camps:
+                if c["id"] not in seen_cid:
+                    seen_cid.add(c["id"])
+                    camps.append(c)
+            r["campaigns"] = camps
+            r["campaign_names"] = [c["name"] for c in camps]
+            manual_camp = (r.get("campaign") or "").strip()
+            if manual_camp and manual_camp not in r["campaign_names"]:
+                r["campaign_names"].append(manual_camp)
+            r["campaign_name"] = ", ".join(r["campaign_names"]) if r["campaign_names"] else manual_camp
+
+            # Group Name & Total Views normalized (Ưu tiên hiển thị Group Name chuẩn, không hiển thị raw UUID)
+            raw_gid = (r.get("group_id") or "").strip()
+            raw_gname = (r.get("group_name") or "").strip()
+            is_uuid_name = bool(re.match(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", raw_gname, re.I))
+        
+            final_gname = ""
+            if raw_gname and not is_uuid_name:
+                final_gname = raw_gname
+            elif raw_gid and raw_gid in group_map:
+                final_gname = group_map[raw_gid]
+            elif raw_gname and raw_gname in group_map:
+                final_gname = group_map[raw_gname]
+            elif raw_gid:
+                final_gname = "Default group"
+
+            r["group_name"] = final_gname
+            r["total_views"] = int(r.get("total_views") or 0)
+            r["views_30d"] = r["total_views"]
+
+            if final_gname and (not raw_gname or is_uuid_name):
+                group_name_updates.append((final_gname, r.get("gpm_id")))
+
+        if group_name_updates:
+            w_conn = None
+            try:
+                w_conn = get_connection()
+                w_cur = w_conn.cursor()
+                w_cur.executemany("UPDATE gpm_profiles SET group_name = ? WHERE gpm_id = ?", group_name_updates)
+                w_conn.commit()
+            except Exception:
+                pass
+            finally:
+                if w_conn is not None:
+                    try:
+                        w_conn.close()
+                    except Exception:
+                        pass
+    finally:
+        conn.close()
 
     return rows
 
@@ -1131,163 +1188,169 @@ def list_gpm_profiles():
 def get_gpm_profile_detail(gpm_id: str):
     """Lấy thông tin chi tiết đầy đủ của một profile GPMLogin (bao gồm thống kê, video, chiến dịch)"""
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM gpm_profiles WHERE gpm_id = ? OR id = ?", (gpm_id, gpm_id))
-    row = cursor.fetchone()
-    if not row:
-        conn.close()
-        raise HTTPException(status_code=404, detail="Không tìm thấy profile GPMLogin")
-
-    profile = dict(row)
-    pid = profile["id"]
-
-    # Channels
     try:
-        cursor.execute("SELECT * FROM profile_channels WHERE gpm_id = ? ORDER BY is_default DESC, id ASC", (profile["gpm_id"],))
-        profile["channels"] = [dict(c) for c in cursor.fetchall()]
-    except Exception:
-        profile["channels"] = []
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM gpm_profiles WHERE gpm_id = ? OR id = ?", (gpm_id, gpm_id))
+        row = cursor.fetchone()
+        if not row:
+            conn.close()
+            raise HTTPException(status_code=404, detail="Không tìm thấy profile GPMLogin")
 
-    # Campaigns
-    profile_camps = []
-    try:
-        cursor.execute("SELECT id, name, gpm_profile_id, gpm_profile_ids, is_active FROM campaigns ORDER BY id DESC")
-        for c in cursor.fetchall():
-            c_dict = dict(c)
-            c_name = c_dict.get("name") or f"Chiến dịch #{c_dict.get('id')}"
-            p_ids = set()
-            if c_dict.get("gpm_profile_id"):
-                p_ids.add(str(c_dict["gpm_profile_id"]))
-            if c_dict.get("gpm_profile_ids"):
-                try:
-                    loaded = json.loads(c_dict["gpm_profile_ids"])
-                    if isinstance(loaded, list):
-                        for x in loaded:
-                            p_ids.add(str(x))
-                except Exception:
-                    pass
-            if str(pid) in p_ids or str(profile["gpm_id"]) in p_ids:
-                profile_camps.append({
-                    "id": c_dict["id"],
-                    "name": c_name,
-                    "is_active": c_dict.get("is_active", 1)
-                })
-    except Exception:
-        pass
+        profile = dict(row)
+        pid = profile["id"]
 
-    profile["campaigns"] = profile_camps
-    profile["campaign_names"] = [c["name"] for c in profile_camps]
-    manual_camp = (profile.get("campaign") or "").strip()
-    if manual_camp and manual_camp not in profile["campaign_names"]:
-        profile["campaign_names"].append(manual_camp)
-    profile["campaign_name"] = ", ".join(profile["campaign_names"]) if profile["campaign_names"] else manual_camp
-    profile["group_name"] = (profile.get("group_name") or profile.get("group_id") or "").strip()
-    profile["total_views"] = int(profile.get("total_views") or 0)
-    profile["views_7d"] = profile["total_views"]
-    _normalize_profile_flop_fields(profile)
-    profile["has_cookie"] = bool(profile.get("sec_uid"))
-
-    # Đếm số video đã đăng thành công qua App (upload_tasks completed)
-    try:
-        cursor.execute("""
-            SELECT COUNT(*) as total_posts,
-                   COALESCE(AVG(views_count), 0) as avg_views,
-                   COALESCE(MAX(views_count), 0) as max_views
-            FROM upload_tasks
-            WHERE gpm_profile_id = ? AND status = 'completed'
-        """, (pid,))
-        row_ut = cursor.fetchone()
-        ut_posts = int(row_ut["total_posts"] or 0) if row_ut else 0
-        ut_avg_views = round(row_ut["avg_views"] or 0.0, 1) if row_ut else 0.0
-        ut_max_views = int(row_ut["max_views"] or 0) if row_ut else 0
-        profile["app_uploaded_count"] = ut_posts
-    except Exception:
-        ut_posts, ut_avg_views, ut_max_views = 0, 0.0, 0
-        profile["app_uploaded_count"] = 0
-
-    # Thống kê video thực tế trên kênh TikTok (profile_videos, fallback sang upload_tasks như list_gpm_profiles)
-    try:
-        cursor.execute("""
-            SELECT COUNT(*) as total_posts,
-                   COALESCE(AVG(views_count), 0) as avg_views,
-                   COALESCE(MAX(views_count), 0) as max_views
-            FROM profile_videos
-            WHERE gpm_profile_id = ? AND video_status = 'published'
-        """, (pid,))
-        pv_s = cursor.fetchone()
-        total_posts = int(pv_s["total_posts"] or 0) if pv_s else 0
-        avg_views = round(pv_s["avg_views"] or 0.0, 1) if pv_s else 0.0
-        max_views = int(pv_s["max_views"] or 0) if pv_s else 0
-
-        if total_posts == 0 and ut_posts > 0:
-            total_posts, avg_views, max_views = ut_posts, ut_avg_views, ut_max_views
-
-        profile["tiktok_video_count"] = total_posts
-        profile["total_posts"] = total_posts
-        profile["avg_views"] = avg_views
-        profile["max_views"] = max_views
-    except Exception:
-        profile["tiktok_video_count"] = ut_posts
-        profile["total_posts"] = ut_posts
-        profile["avg_views"] = ut_avg_views
-        profile["max_views"] = ut_max_views
-
-    # Recent published videos
-    try:
-        cursor.execute("""
-            SELECT id, video_id_str, title, views_count, likes_count, video_status, posted_at, scraped_at
-            FROM profile_videos
-            WHERE gpm_profile_id = ?
-            ORDER BY id DESC LIMIT 10
-        """, (pid,))
-        profile["recent_videos"] = [dict(v) for v in cursor.fetchall()]
-        profile["profile_videos"] = profile["recent_videos"]
-    except Exception:
-        profile["recent_videos"] = []
-        profile["profile_videos"] = []
-
-    # Recent upload tasks
-    try:
-        cursor.execute("""
-            SELECT id, title, post_url, status, scheduled_time, uploaded_at, error_message
-            FROM upload_tasks
-            WHERE gpm_profile_id = ?
-            ORDER BY id DESC LIMIT 10
-        """, (pid,))
-        profile["recent_tasks"] = [dict(t) for t in cursor.fetchall()]
-    except Exception:
-        profile["recent_tasks"] = []
-
-    # Group Name normalized
-    raw_gid = (profile.get("group_id") or "").strip()
-    raw_gname = (profile.get("group_name") or "").strip()
-    is_uuid_name = bool(re.match(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", raw_gname, re.I))
-    if is_uuid_name or not raw_gname:
+        # Channels
         try:
-            from backend.modules.gpm_client import gpm_client
-            g_map = gpm_client.list_groups()
-            profile["group_name"] = g_map.get(raw_gid) or g_map.get(raw_gname) or ("Default group" if raw_gid else "")
+            cursor.execute("SELECT * FROM profile_channels WHERE gpm_id = ? ORDER BY is_default DESC, id ASC", (profile["gpm_id"],))
+            profile["channels"] = [dict(c) for c in cursor.fetchall()]
         except Exception:
-            profile["group_name"] = "Default group" if raw_gid else ""
+            profile["channels"] = []
 
-    conn.close()
+        # Campaigns
+        profile_camps = []
+        try:
+            cursor.execute("SELECT id, name, gpm_profile_id, gpm_profile_ids, is_active FROM campaigns ORDER BY id DESC")
+            for c in cursor.fetchall():
+                c_dict = dict(c)
+                c_name = c_dict.get("name") or f"Chiến dịch #{c_dict.get('id')}"
+                p_ids = set()
+                if c_dict.get("gpm_profile_id"):
+                    p_ids.add(str(c_dict["gpm_profile_id"]))
+                if c_dict.get("gpm_profile_ids"):
+                    try:
+                        loaded = json.loads(c_dict["gpm_profile_ids"])
+                        if isinstance(loaded, list):
+                            for x in loaded:
+                                p_ids.add(str(x))
+                    except Exception:
+                        pass
+                if str(pid) in p_ids or str(profile["gpm_id"]) in p_ids:
+                    profile_camps.append({
+                        "id": c_dict["id"],
+                        "name": c_name,
+                        "is_active": c_dict.get("is_active", 1)
+                    })
+        except Exception:
+            pass
+
+        profile["campaigns"] = profile_camps
+        profile["campaign_names"] = [c["name"] for c in profile_camps]
+        manual_camp = (profile.get("campaign") or "").strip()
+        if manual_camp and manual_camp not in profile["campaign_names"]:
+            profile["campaign_names"].append(manual_camp)
+        profile["campaign_name"] = ", ".join(profile["campaign_names"]) if profile["campaign_names"] else manual_camp
+        profile["group_name"] = (profile.get("group_name") or profile.get("group_id") or "").strip()
+        profile["total_views"] = int(profile.get("total_views") or 0)
+        profile["views_30d"] = profile["total_views"]
+        _normalize_profile_flop_fields(profile)
+        profile["has_cookie"] = bool(profile.get("sec_uid"))
+
+        # Đếm số video đã đăng thành công qua App (upload_tasks completed)
+        try:
+            cursor.execute("""
+                SELECT COUNT(*) as total_posts,
+                       COALESCE(AVG(views_count), 0) as avg_views,
+                       COALESCE(MAX(views_count), 0) as max_views
+                FROM upload_tasks
+                WHERE gpm_profile_id = ? AND status = 'completed'
+            """, (pid,))
+            row_ut = cursor.fetchone()
+            ut_posts = int(row_ut["total_posts"] or 0) if row_ut else 0
+            ut_avg_views = round(row_ut["avg_views"] or 0.0, 1) if row_ut else 0.0
+            ut_max_views = int(row_ut["max_views"] or 0) if row_ut else 0
+            profile["app_uploaded_count"] = ut_posts
+        except Exception:
+            ut_posts, ut_avg_views, ut_max_views = 0, 0.0, 0
+            profile["app_uploaded_count"] = 0
+
+        # Thống kê video thực tế trên kênh TikTok (profile_videos, fallback sang upload_tasks như list_gpm_profiles)
+        try:
+            cursor.execute("""
+                SELECT COUNT(*) as total_posts,
+                       COALESCE(AVG(views_count), 0) as avg_views,
+                       COALESCE(MAX(views_count), 0) as max_views
+                FROM profile_videos
+                WHERE gpm_profile_id = ? AND video_status = 'published'
+            """, (pid,))
+            pv_s = cursor.fetchone()
+            total_posts = int(pv_s["total_posts"] or 0) if pv_s else 0
+            avg_views = round(pv_s["avg_views"] or 0.0, 1) if pv_s else 0.0
+            max_views = int(pv_s["max_views"] or 0) if pv_s else 0
+
+            if total_posts == 0 and ut_posts > 0:
+                total_posts, avg_views, max_views = ut_posts, ut_avg_views, ut_max_views
+
+            profile["tiktok_video_count"] = total_posts
+            profile["total_posts"] = total_posts
+            profile["avg_views"] = avg_views
+            profile["max_views"] = max_views
+        except Exception:
+            profile["tiktok_video_count"] = ut_posts
+            profile["total_posts"] = ut_posts
+            profile["avg_views"] = ut_avg_views
+            profile["max_views"] = ut_max_views
+
+        # Recent published videos
+        try:
+            cursor.execute("""
+                SELECT id, video_id_str, title, views_count, likes_count, video_status, posted_at, scraped_at
+                FROM profile_videos
+                WHERE gpm_profile_id = ?
+                ORDER BY id DESC LIMIT 10
+            """, (pid,))
+            profile["recent_videos"] = [dict(v) for v in cursor.fetchall()]
+            profile["profile_videos"] = profile["recent_videos"]
+        except Exception:
+            profile["recent_videos"] = []
+            profile["profile_videos"] = []
+
+        # Recent upload tasks
+        try:
+            cursor.execute("""
+                SELECT id, title, post_url, status, scheduled_time, uploaded_at, error_message
+                FROM upload_tasks
+                WHERE gpm_profile_id = ?
+                ORDER BY id DESC LIMIT 10
+            """, (pid,))
+            profile["recent_tasks"] = [dict(t) for t in cursor.fetchall()]
+        except Exception:
+            profile["recent_tasks"] = []
+
+        # Group Name normalized
+        raw_gid = (profile.get("group_id") or "").strip()
+        raw_gname = (profile.get("group_name") or "").strip()
+        is_uuid_name = bool(re.match(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", raw_gname, re.I))
+        if is_uuid_name or not raw_gname:
+            try:
+                from backend.modules.gpm_client import gpm_client
+                g_map = gpm_client.list_groups()
+                profile["group_name"] = g_map.get(raw_gid) or g_map.get(raw_gname) or ("Default group" if raw_gid else "")
+            except Exception:
+                profile["group_name"] = "Default group" if raw_gid else ""
+
+        conn.close()
+    finally:
+        conn.close()
     return profile
 
 @app.delete("/api/gpm/profiles/{gpm_id}")
 def delete_gpm_profile(gpm_id: str):
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT id, name FROM gpm_profiles WHERE gpm_id = ?", (gpm_id,))
-    row = cursor.fetchone()
-    if not row:
-        conn.close()
-        raise HTTPException(status_code=404, detail="Không tìm thấy profile GPMLogin")
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id, name FROM gpm_profiles WHERE gpm_id = ?", (gpm_id,))
+        row = cursor.fetchone()
+        if not row:
+            conn.close()
+            raise HTTPException(status_code=404, detail="Không tìm thấy profile GPMLogin")
 
-    p_name = row["name"]
-    cursor.execute("DELETE FROM gpm_profiles WHERE gpm_id = ?", (gpm_id,))
-    cursor.execute("DELETE FROM profile_channels WHERE gpm_id = ?", (gpm_id,))
-    conn.commit()
-    conn.close()
+        p_name = row["name"]
+        cursor.execute("DELETE FROM gpm_profiles WHERE gpm_id = ?", (gpm_id,))
+        cursor.execute("DELETE FROM profile_channels WHERE gpm_id = ?", (gpm_id,))
+        conn.commit()
+        conn.close()
+    finally:
+        conn.close()
 
     log_event("INFO", f"Đã xóa profile '{p_name}' ({gpm_id}) khỏi hệ thống quản lý Farm")
     return {"status": "success", "message": f"Đã xóa profile '{p_name}' thành công"}
@@ -1297,10 +1360,13 @@ def delete_gpm_profile(gpm_id: str):
 def list_profile_channels(gpm_id: str):
     """Liệt kê tất cả kênh YouTube / trang Facebook của một profile GPM"""
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM profile_channels WHERE gpm_id = ? ORDER BY is_default DESC, id ASC", (gpm_id,))
-    rows = [dict(r) for r in cursor.fetchall()]
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM profile_channels WHERE gpm_id = ? ORDER BY is_default DESC, id ASC", (gpm_id,))
+        rows = [dict(r) for r in cursor.fetchall()]
+        conn.close()
+    finally:
+        conn.close()
     return rows
 
 @app.post("/api/gpm/profiles/{gpm_id}/channels/sync")
@@ -1317,58 +1383,64 @@ def sync_profile_channels_api(gpm_id: str):
 def set_default_channel(gpm_id: str, channel_id: str):
     """Đặt một kênh/trang làm mặc định cho profile"""
     conn = get_connection()
-    cursor = conn.cursor()
-    # Reset all defaults for this profile
-    cursor.execute("UPDATE profile_channels SET is_default = 0 WHERE gpm_id = ?", (gpm_id,))
-    # Set the selected one as default
-    cursor.execute("UPDATE profile_channels SET is_default = 1 WHERE gpm_id = ? AND channel_id = ?", (gpm_id, channel_id))
+    try:
+        cursor = conn.cursor()
+        # Reset all defaults for this profile
+        cursor.execute("UPDATE profile_channels SET is_default = 0 WHERE gpm_id = ?", (gpm_id,))
+        # Set the selected one as default
+        cursor.execute("UPDATE profile_channels SET is_default = 1 WHERE gpm_id = ? AND channel_id = ?", (gpm_id, channel_id))
     
-    # Đồng bộ thông tin kênh được chọn làm mặc định lên gpm_profiles
-    cursor.execute("SELECT * FROM profile_channels WHERE gpm_id = ? AND channel_id = ?", (gpm_id, channel_id))
-    ch = cursor.fetchone()
-    if ch:
-        cursor.execute("SELECT platform FROM gpm_profiles WHERE gpm_id = ?", (gpm_id,))
-        p_row = cursor.fetchone()
-        plat = (p_row["platform"] if p_row and p_row["platform"] else "").lower()
-        f_count = ch["followers_count"] or 0
-        from backend.database import get_follower_thresholds
-        thresholds = get_follower_thresholds()
-        target_th = thresholds.get(plat, 1000)
-        is_10k = 1 if f_count >= target_th else 0
-        if plat == "youtube":
-            clean_handle = ch["channel_url"] or ch["channel_name"] or ch["channel_id"]
-            if not clean_handle.startswith("@") and not clean_handle.startswith("UC"):
-                clean_handle = "@" + clean_handle
-            cursor.execute("""
-                UPDATE gpm_profiles 
-                SET channel_handle = ?, tiktok_username = ?, tiktok_nickname = ?, followers_count = ?, eligible_10k = ?
-                WHERE gpm_id = ?
-            """, (clean_handle, clean_handle, ch["channel_name"], f_count, is_10k, gpm_id))
-        elif plat == "facebook":
-            cursor.execute("""
-                UPDATE gpm_profiles 
-                SET fb_page_id = ?, tiktok_username = ?, tiktok_nickname = ?, followers_count = ?, eligible_10k = ?
-                WHERE gpm_id = ?
-            """, (ch["channel_id"], ch["channel_id"], ch["channel_name"], f_count, is_10k, gpm_id))
-        else:
-            cursor.execute("""
-                UPDATE gpm_profiles 
-                SET tiktok_username = ?, tiktok_nickname = ?, followers_count = ?, eligible_10k = ?
-                WHERE gpm_id = ?
-            """, (ch["channel_id"], ch["channel_name"], f_count, is_10k, gpm_id))
+        # Đồng bộ thông tin kênh được chọn làm mặc định lên gpm_profiles
+        cursor.execute("SELECT * FROM profile_channels WHERE gpm_id = ? AND channel_id = ?", (gpm_id, channel_id))
+        ch = cursor.fetchone()
+        if ch:
+            cursor.execute("SELECT platform FROM gpm_profiles WHERE gpm_id = ?", (gpm_id,))
+            p_row = cursor.fetchone()
+            plat = (p_row["platform"] if p_row and p_row["platform"] else "").lower()
+            f_count = ch["followers_count"] or 0
+            from backend.database import get_follower_thresholds
+            thresholds = get_follower_thresholds()
+            target_th = thresholds.get(plat, 1000)
+            is_10k = 1 if f_count >= target_th else 0
+            if plat == "youtube":
+                clean_handle = ch["channel_url"] or ch["channel_name"] or ch["channel_id"]
+                if not clean_handle.startswith("@") and not clean_handle.startswith("UC"):
+                    clean_handle = "@" + clean_handle
+                cursor.execute("""
+                    UPDATE gpm_profiles 
+                    SET channel_handle = ?, tiktok_username = ?, tiktok_nickname = ?, followers_count = ?, eligible_10k = ?
+                    WHERE gpm_id = ?
+                """, (clean_handle, clean_handle, ch["channel_name"], f_count, is_10k, gpm_id))
+            elif plat == "facebook":
+                cursor.execute("""
+                    UPDATE gpm_profiles 
+                    SET fb_page_id = ?, tiktok_username = ?, tiktok_nickname = ?, followers_count = ?, eligible_10k = ?
+                    WHERE gpm_id = ?
+                """, (ch["channel_id"], ch["channel_id"], ch["channel_name"], f_count, is_10k, gpm_id))
+            else:
+                cursor.execute("""
+                    UPDATE gpm_profiles 
+                    SET tiktok_username = ?, tiktok_nickname = ?, followers_count = ?, eligible_10k = ?
+                    WHERE gpm_id = ?
+                """, (ch["channel_id"], ch["channel_name"], f_count, is_10k, gpm_id))
 
-    conn.commit()
-    conn.close()
+        conn.commit()
+        conn.close()
+    finally:
+        conn.close()
     return {"status": "success", "message": f"Đã đặt kênh {channel_id} làm mặc định"}
 
 @app.delete("/api/gpm/profiles/{gpm_id}/channels/{channel_id}")
 def delete_profile_channel(gpm_id: str, channel_id: str):
     """Xóa một kênh/trang khỏi danh sách profile"""
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("DELETE FROM profile_channels WHERE gpm_id = ? AND channel_id = ?", (gpm_id, channel_id))
-    conn.commit()
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM profile_channels WHERE gpm_id = ? AND channel_id = ?", (gpm_id, channel_id))
+        conn.commit()
+        conn.close()
+    finally:
+        conn.close()
     return {"status": "success", "message": f"Đã xóa kênh {channel_id}"}
 
 
@@ -1376,72 +1448,75 @@ def delete_profile_channel(gpm_id: str, channel_id: str):
 def update_profile_channel_endpoint(gpm_id: str, channel_id: str, req: UpdateProfileChannelRequest):
     """Cập nhật thông tin kênh / trang con (tên, handle/url, số lượng followers/subs)"""
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM profile_channels WHERE gpm_id = ? AND channel_id = ?", (gpm_id, channel_id))
-    ch = cursor.fetchone()
-    if not ch:
-        conn.close()
-        raise HTTPException(status_code=404, detail="Không tìm thấy kênh hoặc trang con")
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM profile_channels WHERE gpm_id = ? AND channel_id = ?", (gpm_id, channel_id))
+        ch = cursor.fetchone()
+        if not ch:
+            conn.close()
+            raise HTTPException(status_code=404, detail="Không tìm thấy kênh hoặc trang con")
 
-    name = req.channel_name if req.channel_name is not None else ch["channel_name"]
-    url = req.channel_url if req.channel_url is not None else ch["channel_url"]
-    f_count = req.followers_count if req.followers_count is not None else (ch["followers_count"] or 0)
-    target_id = req.new_channel_id.strip() if req.new_channel_id and req.new_channel_id.strip() else channel_id
+        name = req.channel_name if req.channel_name is not None else ch["channel_name"]
+        url = req.channel_url if req.channel_url is not None else ch["channel_url"]
+        f_count = req.followers_count if req.followers_count is not None else (ch["followers_count"] or 0)
+        target_id = req.new_channel_id.strip() if req.new_channel_id and req.new_channel_id.strip() else channel_id
 
-    # 1. Cập nhật kênh tại profile hiện tại
-    cursor.execute("""
-        UPDATE profile_channels 
-        SET channel_id = ?, channel_name = ?, channel_url = ?, followers_count = ?
-        WHERE gpm_id = ? AND channel_id = ?
-    """, (target_id, name, url, f_count, gpm_id, channel_id))
+        # 1. Cập nhật kênh tại profile hiện tại
+        cursor.execute("""
+            UPDATE profile_channels 
+            SET channel_id = ?, channel_name = ?, channel_url = ?, followers_count = ?
+            WHERE gpm_id = ? AND channel_id = ?
+        """, (target_id, name, url, f_count, gpm_id, channel_id))
 
-    # 2. Tự động đồng bộ tên / handle / số sub sang tất cả các profile liên kết cùng sở hữu kênh/trang này (GPMLogin & GenLogin)
-    cursor.execute("""
-        UPDATE profile_channels 
-        SET channel_name = ?, channel_url = ?, followers_count = ?
-        WHERE channel_id = ?
-    """, (name, url, f_count, target_id))
+        # 2. Tự động đồng bộ tên / handle / số sub sang tất cả các profile liên kết cùng sở hữu kênh/trang này (GPMLogin & GenLogin)
+        cursor.execute("""
+            UPDATE profile_channels 
+            SET channel_name = ?, channel_url = ?, followers_count = ?
+            WHERE channel_id = ?
+        """, (name, url, f_count, target_id))
 
-    # 3. Đồng bộ lên gpm_profiles cho tất cả profile liên kết mà kênh này đang là mặc định
-    cursor.execute("SELECT gpm_id, is_default FROM profile_channels WHERE channel_id = ?", (target_id,))
-    linked_ch_rows = cursor.fetchall()
+        # 3. Đồng bộ lên gpm_profiles cho tất cả profile liên kết mà kênh này đang là mặc định
+        cursor.execute("SELECT gpm_id, is_default FROM profile_channels WHERE channel_id = ?", (target_id,))
+        linked_ch_rows = cursor.fetchall()
     
-    from backend.database import get_follower_thresholds
-    thresholds = get_follower_thresholds()
+        from backend.database import get_follower_thresholds
+        thresholds = get_follower_thresholds()
 
-    for l_row in linked_ch_rows:
-        if l_row["is_default"]:
-            l_gid = l_row["gpm_id"]
-            cursor.execute("SELECT platform FROM gpm_profiles WHERE gpm_id = ?", (l_gid,))
-            p_row = cursor.fetchone()
-            plat = (p_row["platform"] if p_row and p_row["platform"] else "tiktok").lower()
-            target_th = thresholds.get(plat, 1000)
-            is_10k = 1 if f_count >= target_th else 0
+        for l_row in linked_ch_rows:
+            if l_row["is_default"]:
+                l_gid = l_row["gpm_id"]
+                cursor.execute("SELECT platform FROM gpm_profiles WHERE gpm_id = ?", (l_gid,))
+                p_row = cursor.fetchone()
+                plat = (p_row["platform"] if p_row and p_row["platform"] else "tiktok").lower()
+                target_th = thresholds.get(plat, 1000)
+                is_10k = 1 if f_count >= target_th else 0
 
-            if plat == "youtube":
-                clean_handle = url or target_id
-                if not clean_handle.startswith("@") and not clean_handle.startswith("UC"):
-                    clean_handle = "@" + clean_handle
-                cursor.execute("""
-                    UPDATE gpm_profiles 
-                    SET channel_handle = ?, tiktok_username = ?, tiktok_nickname = ?, followers_count = ?, eligible_10k = ?
-                    WHERE gpm_id = ?
-                """, (clean_handle, clean_handle, name, f_count, is_10k, l_gid))
-            elif plat == "facebook":
-                cursor.execute("""
-                    UPDATE gpm_profiles 
-                    SET fb_page_id = ?, tiktok_username = ?, tiktok_nickname = ?, followers_count = ?, eligible_10k = ?
-                    WHERE gpm_id = ?
-                """, (target_id, target_id, name, f_count, is_10k, l_gid))
-            else:
-                cursor.execute("""
-                    UPDATE gpm_profiles 
-                    SET tiktok_username = ?, tiktok_nickname = ?, followers_count = ?, eligible_10k = ?
-                    WHERE gpm_id = ?
-                """, (target_id, name, f_count, is_10k, l_gid))
+                if plat == "youtube":
+                    clean_handle = url or target_id
+                    if not clean_handle.startswith("@") and not clean_handle.startswith("UC"):
+                        clean_handle = "@" + clean_handle
+                    cursor.execute("""
+                        UPDATE gpm_profiles 
+                        SET channel_handle = ?, tiktok_username = ?, tiktok_nickname = ?, followers_count = ?, eligible_10k = ?
+                        WHERE gpm_id = ?
+                    """, (clean_handle, clean_handle, name, f_count, is_10k, l_gid))
+                elif plat == "facebook":
+                    cursor.execute("""
+                        UPDATE gpm_profiles 
+                        SET fb_page_id = ?, tiktok_username = ?, tiktok_nickname = ?, followers_count = ?, eligible_10k = ?
+                        WHERE gpm_id = ?
+                    """, (target_id, target_id, name, f_count, is_10k, l_gid))
+                else:
+                    cursor.execute("""
+                        UPDATE gpm_profiles 
+                        SET tiktok_username = ?, tiktok_nickname = ?, followers_count = ?, eligible_10k = ?
+                        WHERE gpm_id = ?
+                    """, (target_id, name, f_count, is_10k, l_gid))
 
-    conn.commit()
-    conn.close()
+        conn.commit()
+        conn.close()
+    finally:
+        conn.close()
     return {"status": "success", "message": f"Đã cập nhật kênh {target_id}"}
 
 
@@ -1455,16 +1530,19 @@ def update_channel_notify_status_endpoint(gpm_id: str, channel_id: str, req: Cha
         raise HTTPException(status_code=400, detail="Trạng thái không hợp lệ (phải là tracking, sent, hoặc muted)")
 
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT id, channel_name FROM profile_channels WHERE gpm_id = ? AND channel_id = ?", (gpm_id, channel_id))
-    ch = cursor.fetchone()
-    if not ch:
-        conn.close()
-        raise HTTPException(status_code=404, detail="Không tìm thấy kênh hoặc trang con")
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id, channel_name FROM profile_channels WHERE gpm_id = ? AND channel_id = ?", (gpm_id, channel_id))
+        ch = cursor.fetchone()
+        if not ch:
+            conn.close()
+            raise HTTPException(status_code=404, detail="Không tìm thấy kênh hoặc trang con")
 
-    cursor.execute("UPDATE profile_channels SET notify_status = ? WHERE gpm_id = ? AND channel_id = ?", (status, gpm_id, channel_id))
-    conn.commit()
-    conn.close()
+        cursor.execute("UPDATE profile_channels SET notify_status = ? WHERE gpm_id = ? AND channel_id = ?", (status, gpm_id, channel_id))
+        conn.commit()
+        conn.close()
+    finally:
+        conn.close()
 
     status_labels = {
         "tracking": "Đang theo dõi",
@@ -1482,10 +1560,13 @@ def update_channel_notify_status_endpoint(gpm_id: str, channel_id: str, req: Cha
 @app.get("/api/gpm/profiles/{gpm_id}/stage")
 def get_gpm_profile_growth_stage(gpm_id: str):
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT id FROM gpm_profiles WHERE gpm_id = ?", (gpm_id,))
-    row = cursor.fetchone()
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id FROM gpm_profiles WHERE gpm_id = ?", (gpm_id,))
+        row = cursor.fetchone()
+        conn.close()
+    finally:
+        conn.close()
     if not row:
         raise HTTPException(status_code=404, detail="Không tìm thấy profile GPMLogin")
     from backend.modules.account_warmup import account_warmup
@@ -1494,10 +1575,13 @@ def get_gpm_profile_growth_stage(gpm_id: str):
 @app.post("/api/gpm/profiles/{gpm_id}/warmup")
 def trigger_gpm_profile_warmup(gpm_id: str, bg_tasks: BackgroundTasks, minutes: float = 15.0):
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT id, name FROM gpm_profiles WHERE gpm_id = ?", (gpm_id,))
-    row = cursor.fetchone()
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id, name FROM gpm_profiles WHERE gpm_id = ?", (gpm_id,))
+        row = cursor.fetchone()
+        conn.close()
+    finally:
+        conn.close()
     if not row:
         raise HTTPException(status_code=404, detail="Không tìm thấy profile GPMLogin")
 
@@ -1561,12 +1645,15 @@ def search_youtube_channels(req: SearchKeywordRequest):
     # Đánh dấu các kênh đã lưu trong DB
     try:
         conn = get_connection()
-        cursor = conn.cursor()
-        cursor.execute("SELECT channel_id FROM channels")
-        saved_ids_raw = [row[0] for row in cursor.fetchall() if row[0]]
-        saved_ids_set = set(saved_ids_raw)
-        saved_ids_lower = {x.strip().lower() for x in saved_ids_raw}
-        conn.close()
+        try:
+            cursor = conn.cursor()
+            cursor.execute("SELECT channel_id FROM channels")
+            saved_ids_raw = [row[0] for row in cursor.fetchall() if row[0]]
+            saved_ids_set = set(saved_ids_raw)
+            saved_ids_lower = {x.strip().lower() for x in saved_ids_raw}
+            conn.close()
+        finally:
+            conn.close()
         for ch in results:
             cid = (ch.get("channel_id") or "").strip()
             ch["is_saved"] = (cid in saved_ids_set) or (cid.lower() in saved_ids_lower)
@@ -1584,22 +1671,28 @@ def save_channels(channels: List[Dict[str, Any]]):
 @app.post("/api/youtube/unsave-channel")
 def unsave_channel(req: UnsaveChannelRequest):
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("DELETE FROM channels WHERE channel_id = ?", (req.channel_id,))
-    deleted = cursor.rowcount
-    conn.commit()
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM channels WHERE channel_id = ?", (req.channel_id,))
+        deleted = cursor.rowcount
+        conn.commit()
+        conn.close()
+    finally:
+        conn.close()
     log_event("INFO", f"Đã bỏ lưu kênh YouTube (channel_id: {req.channel_id})")
     return {"status": "success", "deleted": deleted}
 
 @app.delete("/api/youtube/channels/{channel_id}")
 def delete_channel(channel_id: str):
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("DELETE FROM channels WHERE channel_id = ?", (channel_id,))
-    deleted = cursor.rowcount
-    conn.commit()
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM channels WHERE channel_id = ?", (channel_id,))
+        deleted = cursor.rowcount
+        conn.commit()
+        conn.close()
+    finally:
+        conn.close()
     log_event("INFO", f"Đã xóa kênh YouTube (channel_id: {channel_id})")
     return {"status": "success", "deleted": deleted}
 
@@ -1888,50 +1981,53 @@ def assign_single_channel_group(req: ChannelAssignSingle):
 @app.get("/api/youtube/channels")
 def list_saved_channels():
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute('''
-        SELECT c.*, 
-            cg.name as group_name,
-            cg.color as group_color,
-            cg.icon as group_icon,
-            (SELECT COUNT(*) FROM videos v WHERE v.channel_id = c.channel_id) as downloaded_count,
-            (SELECT COUNT(*) FROM videos v WHERE v.channel_id = c.channel_id AND v.status = 'rendered') as rendered_count
-        FROM channels c 
-        LEFT JOIN channel_groups cg ON c.group_id = cg.id
-        ORDER BY c.is_active DESC, c.id DESC
-    ''')
-    rows = [dict(r) for r in cursor.fetchall()]
-
-    # Ánh xạ Campaign vào từng kênh YouTube
-    camp_by_channel_id = {}
     try:
-        cursor.execute("SELECT id, name, channel_id, channel_ids, is_active FROM campaigns ORDER BY id DESC")
-        for c in cursor.fetchall():
-            c_dict = dict(c)
-            c_name = c_dict.get("name") or f"Chiến dịch #{c_dict.get('id')}"
-            c_id = c_dict.get("id")
-            ch_ids = set()
-            if c_dict.get("channel_id"):
-                ch_ids.add(str(c_dict["channel_id"]).strip())
-            if c_dict.get("channel_ids"):
-                try:
-                    loaded = json.loads(c_dict["channel_ids"])
-                    if isinstance(loaded, list):
-                        for x in loaded:
-                            if x:
-                                ch_ids.add(str(x).strip())
-                except Exception:
-                    pass
-            for cid_key in ch_ids:
-                camp_by_channel_id.setdefault(cid_key, []).append({
-                    "id": c_id,
-                    "name": c_name,
-                    "is_active": c_dict.get("is_active", 1)
-                })
-    except Exception:
-        pass
+        cursor = conn.cursor()
+        cursor.execute('''
+            SELECT c.*, 
+                cg.name as group_name,
+                cg.color as group_color,
+                cg.icon as group_icon,
+                (SELECT COUNT(*) FROM videos v WHERE v.channel_id = c.channel_id) as downloaded_count,
+                (SELECT COUNT(*) FROM videos v WHERE v.channel_id = c.channel_id AND v.status = 'rendered') as rendered_count
+            FROM channels c 
+            LEFT JOIN channel_groups cg ON c.group_id = cg.id
+            ORDER BY c.is_active DESC, c.id DESC
+        ''')
+        rows = [dict(r) for r in cursor.fetchall()]
 
-    conn.close()
+        # Ánh xạ Campaign vào từng kênh YouTube
+        camp_by_channel_id = {}
+        try:
+            cursor.execute("SELECT id, name, channel_id, channel_ids, is_active FROM campaigns ORDER BY id DESC")
+            for c in cursor.fetchall():
+                c_dict = dict(c)
+                c_name = c_dict.get("name") or f"Chiến dịch #{c_dict.get('id')}"
+                c_id = c_dict.get("id")
+                ch_ids = set()
+                if c_dict.get("channel_id"):
+                    ch_ids.add(str(c_dict["channel_id"]).strip())
+                if c_dict.get("channel_ids"):
+                    try:
+                        loaded = json.loads(c_dict["channel_ids"])
+                        if isinstance(loaded, list):
+                            for x in loaded:
+                                if x:
+                                    ch_ids.add(str(x).strip())
+                    except Exception:
+                        pass
+                for cid_key in ch_ids:
+                    camp_by_channel_id.setdefault(cid_key, []).append({
+                        "id": c_id,
+                        "name": c_name,
+                        "is_active": c_dict.get("is_active", 1)
+                    })
+        except Exception:
+            pass
+
+        conn.close()
+    finally:
+        conn.close()
     for r in rows:
         r["is_saved"] = True
         ch_key = str(r.get("channel_id", "")).strip()
@@ -1948,20 +2044,23 @@ def list_saved_channels():
 @app.get("/api/youtube/channels/{channel_id}")
 def get_channel_detail(channel_id: str):
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute('''
-        SELECT c.*, 
-            cg.name as group_name,
-            cg.color as group_color,
-            cg.icon as group_icon,
-            (SELECT COUNT(*) FROM videos v WHERE v.channel_id = c.channel_id) as downloaded_count,
-            (SELECT COUNT(*) FROM videos v WHERE v.channel_id = c.channel_id AND v.status = 'rendered') as rendered_count
-        FROM channels c 
-        LEFT JOIN channel_groups cg ON c.group_id = cg.id
-        WHERE c.channel_id = ? COLLATE NOCASE
-    ''', (channel_id,))
-    row = cursor.fetchone()
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute('''
+            SELECT c.*, 
+                cg.name as group_name,
+                cg.color as group_color,
+                cg.icon as group_icon,
+                (SELECT COUNT(*) FROM videos v WHERE v.channel_id = c.channel_id) as downloaded_count,
+                (SELECT COUNT(*) FROM videos v WHERE v.channel_id = c.channel_id AND v.status = 'rendered') as rendered_count
+            FROM channels c 
+            LEFT JOIN channel_groups cg ON c.group_id = cg.id
+            WHERE c.channel_id = ? COLLATE NOCASE
+        ''', (channel_id,))
+        row = cursor.fetchone()
+        conn.close()
+    finally:
+        conn.close()
     if row:
         ch = dict(row)
         for field in ["keywords", "topic_categories", "recent_video_titles"]:
@@ -1999,107 +2098,113 @@ def update_channel_settings(req: UpdateChannelSettingsRequest):
             raise HTTPException(status_code=400, detail="Thời lượng tối thiểu phải nhỏ hơn thời lượng tối đa!")
 
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute('''
-        UPDATE channels SET
-            display_name = ?,
-            custom_proxy = ?,
-            download_dir = ?,
-            render_dir = ?,
-            is_active = ?,
-            auto_download = ?,
-            auto_render = ?,
-            bgm_folder = ?,
-            bgm_volume = ?,
-            min_video_duration = ?,
-            max_video_duration = ?,
-            include_shorts = ?,
-            include_longform = ?,
-            disable_subtitle_for_shorts = ?,
-            subtitle_enabled = ?,
-            subtitle_style = ?,
-            subtitle_position = ?,
-            max_manual_videos = ?,
-            narration_enabled = ?,
-            narration_language = ?,
-            voice_gender = ?,
-            narration_style = ?,
-            disable_narration_for_shorts = ?,
-            keep_original_script_for_shorts = ?,
-            ken_burns_enabled = ?,
-            endcard_enabled = ?,
-            use_ai_images = ?,
-            image_style = ?,
-            visual_source = ?,
-            ai_image_model = ?,
-            ai_video_model = ?,
-            stock_provider = ?,
-            hook_angle = ?,
-            generate_variants = ?,
-            tts_engine = ?,
-            elevenlabs_voice_id = ?,
-            elevenlabs_model = ?
-        WHERE channel_id = ?
-    ''', (
-        req.display_name or '',
-        req.custom_proxy or '',
-        req.download_dir or '',
-        req.render_dir or '',
-        1 if req.is_active else 0,
-        1 if req.auto_download else 0,
-        1 if req.auto_render else 0,
-        req.bgm_folder or '',
-        float(req.bgm_volume) if req.bgm_volume is not None else 0.15,
-        req.min_video_duration,
-        req.max_video_duration,
-        req.include_shorts,
-        req.include_longform,
-        1 if req.disable_subtitle_for_shorts else 0,
-        req.subtitle_enabled,
-        req.subtitle_style or '',
-        req.subtitle_position or '',
-        req.max_manual_videos,
-        1 if req.narration_enabled else 0,
-        req.narration_language or "inherit",
-        req.voice_gender or "inherit",
-        req.narration_style or "inherit",
-        1 if req.disable_narration_for_shorts is None or req.disable_narration_for_shorts else 0,
-        1 if req.keep_original_script_for_shorts is None or req.keep_original_script_for_shorts else 0,
-        1 if req.ken_burns_enabled is None or req.ken_burns_enabled else 0,
-        1 if req.endcard_enabled is None or req.endcard_enabled else 0,
-        1 if req.use_ai_images else 0,
-        req.image_style or 'cinematic',
-        req.visual_source or 'ai',
-        req.ai_image_model or 'flux',
-        req.ai_video_model or 'fal_ltx',
-        req.stock_provider or 'all',
-        req.hook_angle or 'inherit',
-        req.generate_variants if req.generate_variants is not None else -1,
-        req.tts_engine or 'edge-tts',
-        req.elevenlabs_voice_id or '',
-        req.elevenlabs_model or 'eleven_multilingual_v2',
-        req.channel_id
-    ))
-    conn.commit()
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute('''
+            UPDATE channels SET
+                display_name = ?,
+                custom_proxy = ?,
+                download_dir = ?,
+                render_dir = ?,
+                is_active = ?,
+                auto_download = ?,
+                auto_render = ?,
+                bgm_folder = ?,
+                bgm_volume = ?,
+                min_video_duration = ?,
+                max_video_duration = ?,
+                include_shorts = ?,
+                include_longform = ?,
+                disable_subtitle_for_shorts = ?,
+                subtitle_enabled = ?,
+                subtitle_style = ?,
+                subtitle_position = ?,
+                max_manual_videos = ?,
+                narration_enabled = ?,
+                narration_language = ?,
+                voice_gender = ?,
+                narration_style = ?,
+                disable_narration_for_shorts = ?,
+                keep_original_script_for_shorts = ?,
+                ken_burns_enabled = ?,
+                endcard_enabled = ?,
+                use_ai_images = ?,
+                image_style = ?,
+                visual_source = ?,
+                ai_image_model = ?,
+                ai_video_model = ?,
+                stock_provider = ?,
+                hook_angle = ?,
+                generate_variants = ?,
+                tts_engine = ?,
+                elevenlabs_voice_id = ?,
+                elevenlabs_model = ?
+            WHERE channel_id = ?
+        ''', (
+            req.display_name or '',
+            req.custom_proxy or '',
+            req.download_dir or '',
+            req.render_dir or '',
+            1 if req.is_active else 0,
+            1 if req.auto_download else 0,
+            1 if req.auto_render else 0,
+            req.bgm_folder or '',
+            float(req.bgm_volume) if req.bgm_volume is not None else 0.15,
+            req.min_video_duration,
+            req.max_video_duration,
+            req.include_shorts,
+            req.include_longform,
+            1 if req.disable_subtitle_for_shorts else 0,
+            req.subtitle_enabled,
+            req.subtitle_style or '',
+            req.subtitle_position or '',
+            req.max_manual_videos,
+            1 if req.narration_enabled else 0,
+            req.narration_language or "inherit",
+            req.voice_gender or "inherit",
+            req.narration_style or "inherit",
+            1 if req.disable_narration_for_shorts is None or req.disable_narration_for_shorts else 0,
+            1 if req.keep_original_script_for_shorts is None or req.keep_original_script_for_shorts else 0,
+            1 if req.ken_burns_enabled is None or req.ken_burns_enabled else 0,
+            1 if req.endcard_enabled is None or req.endcard_enabled else 0,
+            1 if req.use_ai_images else 0,
+            req.image_style or 'cinematic',
+            req.visual_source or 'ai',
+            req.ai_image_model or 'flux',
+            req.ai_video_model or 'fal_ltx',
+            req.stock_provider or 'all',
+            req.hook_angle or 'inherit',
+            req.generate_variants if req.generate_variants is not None else -1,
+            req.tts_engine or 'edge-tts',
+            req.elevenlabs_voice_id or '',
+            req.elevenlabs_model or 'eleven_multilingual_v2',
+            req.channel_id
+        ))
+        conn.commit()
+        conn.close()
+    finally:
+        conn.close()
     log_event("INFO", f"Đã cập nhật cài đặt kênh: {req.channel_id}")
     return {"status": "success", "message": "Đã lưu cài đặt kênh thành công"}
 
 @app.post("/api/youtube/channels/toggle-status")
 def toggle_channel_status(req: ToggleChannelStatusRequest):
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT is_active, display_name, title FROM channels WHERE channel_id = ?", (req.channel_id,))
-    row = cursor.fetchone()
-    if not row:
-        conn.close()
-        raise HTTPException(status_code=404, detail="Không tìm thấy kênh")
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT is_active, display_name, title FROM channels WHERE channel_id = ?", (req.channel_id,))
+        row = cursor.fetchone()
+        if not row:
+            conn.close()
+            raise HTTPException(status_code=404, detail="Không tìm thấy kênh")
     
-    current_status = row["is_active"]
-    new_status = (1 if req.is_active else 0) if req.is_active is not None else (0 if current_status == 1 else 1)
-    cursor.execute("UPDATE channels SET is_active = ?, auto_download = ? WHERE channel_id = ?", (new_status, new_status, req.channel_id))
-    conn.commit()
-    conn.close()
+        current_status = row["is_active"]
+        new_status = (1 if req.is_active else 0) if req.is_active is not None else (0 if current_status == 1 else 1)
+        cursor.execute("UPDATE channels SET is_active = ?, auto_download = ? WHERE channel_id = ?", (new_status, new_status, req.channel_id))
+        conn.commit()
+        conn.close()
+    finally:
+        conn.close()
     name = row["display_name"] or row["title"]
     state_label = "Hoạt động (Tự động tải & render)" if new_status == 1 else "Tạm ngưng (Dừng tải & render)"
     log_event("INFO", f"Chuyển trạng thái kênh '{name}' sang: {state_label}")
@@ -2108,73 +2213,76 @@ def toggle_channel_status(req: ToggleChannelStatusRequest):
 @app.post("/api/youtube/channels/clear-history")
 def clear_channel_history(req: ClearChannelHistoryRequest):
     conn = get_connection()
-    cursor = conn.cursor()
-    target = (req.target or "all").lower()
+    try:
+        cursor = conn.cursor()
+        target = (req.target or "all").lower()
 
-    files_deleted = 0
-    deleted_count = 0
+        files_deleted = 0
+        deleted_count = 0
 
-    if target == "downloaded":
-        cursor.execute("SELECT id, download_path, rendered_path FROM videos WHERE channel_id = ? AND download_path IS NOT NULL AND download_path != ''", (req.channel_id,))
-        rows = cursor.fetchall()
-        for r in rows:
-            if req.delete_files and r["download_path"] and os.path.exists(r["download_path"]):
-                try:
-                    os.remove(r["download_path"])
-                    files_deleted += 1
-                except Exception:
-                    pass
-            if r["rendered_path"]:
-                cursor.execute("UPDATE videos SET download_path = NULL WHERE id = ?", (r["id"],))
-                deleted_count += 1
-            else:
-                cursor.execute("DELETE FROM videos WHERE id = ?", (r["id"],))
-                deleted_count += 1
-        log_msg = f"Đã xóa lịch sử {deleted_count} video đã tải ({files_deleted} files) của kênh {req.channel_id}"
-
-    elif target == "rendered":
-        cursor.execute("SELECT id, download_path, rendered_path FROM videos WHERE channel_id = ? AND rendered_path IS NOT NULL AND rendered_path != ''", (req.channel_id,))
-        rows = cursor.fetchall()
-        for r in rows:
-            if req.delete_files and r["rendered_path"] and os.path.exists(r["rendered_path"]):
-                try:
-                    os.remove(r["rendered_path"])
-                    files_deleted += 1
-                except Exception:
-                    pass
-            if r["download_path"]:
-                cursor.execute("UPDATE videos SET rendered_path = NULL, status = 'downloaded' WHERE id = ?", (r["id"],))
-                deleted_count += 1
-            else:
-                cursor.execute("DELETE FROM videos WHERE id = ?", (r["id"],))
-                deleted_count += 1
-        log_msg = f"Đã xóa lịch sử {deleted_count} video đã render ({files_deleted} files) của kênh {req.channel_id}"
-
-    else:
-        cursor.execute("SELECT id, download_path, rendered_path FROM videos WHERE channel_id = ?", (req.channel_id,))
-        rows = cursor.fetchall()
-        if req.delete_files:
+        if target == "downloaded":
+            cursor.execute("SELECT id, download_path, rendered_path FROM videos WHERE channel_id = ? AND download_path IS NOT NULL AND download_path != ''", (req.channel_id,))
+            rows = cursor.fetchall()
             for r in rows:
-                if r["download_path"] and os.path.exists(r["download_path"]):
+                if req.delete_files and r["download_path"] and os.path.exists(r["download_path"]):
                     try:
                         os.remove(r["download_path"])
                         files_deleted += 1
                     except Exception:
                         pass
-                if r["rendered_path"] and os.path.exists(r["rendered_path"]):
+                if r["rendered_path"]:
+                    cursor.execute("UPDATE videos SET download_path = NULL WHERE id = ?", (r["id"],))
+                    deleted_count += 1
+                else:
+                    cursor.execute("DELETE FROM videos WHERE id = ?", (r["id"],))
+                    deleted_count += 1
+            log_msg = f"Đã xóa lịch sử {deleted_count} video đã tải ({files_deleted} files) của kênh {req.channel_id}"
+
+        elif target == "rendered":
+            cursor.execute("SELECT id, download_path, rendered_path FROM videos WHERE channel_id = ? AND rendered_path IS NOT NULL AND rendered_path != ''", (req.channel_id,))
+            rows = cursor.fetchall()
+            for r in rows:
+                if req.delete_files and r["rendered_path"] and os.path.exists(r["rendered_path"]):
                     try:
                         os.remove(r["rendered_path"])
                         files_deleted += 1
                     except Exception:
                         pass
+                if r["download_path"]:
+                    cursor.execute("UPDATE videos SET rendered_path = NULL, status = 'downloaded' WHERE id = ?", (r["id"],))
+                    deleted_count += 1
+                else:
+                    cursor.execute("DELETE FROM videos WHERE id = ?", (r["id"],))
+                    deleted_count += 1
+            log_msg = f"Đã xóa lịch sử {deleted_count} video đã render ({files_deleted} files) của kênh {req.channel_id}"
 
-        cursor.execute("DELETE FROM videos WHERE channel_id = ?", (req.channel_id,))
-        cursor.execute("DELETE FROM download_history WHERE channel_id = ?", (req.channel_id,))
-        deleted_count = cursor.rowcount
-        log_msg = f"Đã xóa lịch sử {deleted_count} video ({files_deleted} files) của kênh {req.channel_id}"
+        else:
+            cursor.execute("SELECT id, download_path, rendered_path FROM videos WHERE channel_id = ?", (req.channel_id,))
+            rows = cursor.fetchall()
+            if req.delete_files:
+                for r in rows:
+                    if r["download_path"] and os.path.exists(r["download_path"]):
+                        try:
+                            os.remove(r["download_path"])
+                            files_deleted += 1
+                        except Exception:
+                            pass
+                    if r["rendered_path"] and os.path.exists(r["rendered_path"]):
+                        try:
+                            os.remove(r["rendered_path"])
+                            files_deleted += 1
+                        except Exception:
+                            pass
 
-    conn.commit()
-    conn.close()
+            cursor.execute("DELETE FROM videos WHERE channel_id = ?", (req.channel_id,))
+            cursor.execute("DELETE FROM download_history WHERE channel_id = ?", (req.channel_id,))
+            deleted_count = cursor.rowcount
+            log_msg = f"Đã xóa lịch sử {deleted_count} video ({files_deleted} files) của kênh {req.channel_id}"
+
+        conn.commit()
+        conn.close()
+    finally:
+        conn.close()
     log_event("INFO", log_msg)
     return {"status": "success", "deleted_videos": deleted_count, "files_deleted": files_deleted, "target": target}
 
@@ -2230,16 +2338,19 @@ def get_channel_videos(channel_id: str):
     """Lấy danh sách toàn bộ video và trạng thái render thuộc một kênh theo dõi"""
     sync_local_videos_with_db()
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("""
-        SELECT v.*, COALESCE(c.display_name, c.title, 'Kênh Nguồn') as channel_name, c.render_dir as ch_render_dir
-        FROM videos v
-        LEFT JOIN channels c ON v.channel_id = c.channel_id
-        WHERE v.channel_id = ?
-        ORDER BY v.id DESC
-    """, (channel_id,))
-    rows = [dict(r) for r in cursor.fetchall()]
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT v.*, COALESCE(c.display_name, c.title, 'Kênh Nguồn') as channel_name, c.render_dir as ch_render_dir
+            FROM videos v
+            LEFT JOIN channels c ON v.channel_id = c.channel_id
+            WHERE v.channel_id = ?
+            ORDER BY v.id DESC
+        """, (channel_id,))
+        rows = [dict(r) for r in cursor.fetchall()]
+        conn.close()
+    finally:
+        conn.close()
 
     from backend.config import RENDERED_DIR
     for r in rows:
@@ -2303,81 +2414,84 @@ def get_channel_videos(channel_id: str):
 @app.get("/api/pipeline/status")
 def get_pipeline_status():
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT COUNT(*), COALESCE(SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END), 0) FROM channels")
-    r_ch = cursor.fetchone()
-    total_channels = r_ch[0] or 0
-    active_channels = r_ch[1] or 0
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT COUNT(*), COALESCE(SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END), 0) FROM channels")
+        r_ch = cursor.fetchone()
+        total_channels = r_ch[0] or 0
+        active_channels = r_ch[1] or 0
 
-    cursor.execute("SELECT status, COUNT(*) as cnt FROM videos GROUP BY status")
-    video_stats = {r["status"]: r["cnt"] for r in cursor.fetchall()}
+        cursor.execute("SELECT status, COUNT(*) as cnt FROM videos GROUP BY status")
+        video_stats = {r["status"]: r["cnt"] for r in cursor.fetchall()}
 
-    cursor.execute('''
-        SELECT 
-            COALESCE(SUM(CASE WHEN download_path IS NOT NULL AND download_path != '' THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN rendered_path IS NOT NULL AND rendered_path != '' THEN 1 ELSE 0 END), 0)
-        FROM videos
-    ''')
-    r_vid = cursor.fetchone()
-    downloaded = r_vid[0] or 0
-    rendered = r_vid[1] or 0
+        cursor.execute('''
+            SELECT 
+                COALESCE(SUM(CASE WHEN download_path IS NOT NULL AND download_path != '' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN rendered_path IS NOT NULL AND rendered_path != '' THEN 1 ELSE 0 END), 0)
+            FROM videos
+        ''')
+        r_vid = cursor.fetchone()
+        downloaded = r_vid[0] or 0
+        rendered = r_vid[1] or 0
 
-    cursor.execute('''
-        SELECT 
-            COALESCE(SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END), 0)
-        FROM upload_tasks
-    ''')
-    r_ut = cursor.fetchone()
-    queued = r_ut[0] or 0
-    uploaded = r_ut[1] or 0
+        cursor.execute('''
+            SELECT 
+                COALESCE(SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END), 0)
+            FROM upload_tasks
+        ''')
+        r_ut = cursor.fetchone()
+        queued = r_ut[0] or 0
+        uploaded = r_ut[1] or 0
 
-    cursor.execute("SELECT COUNT(*) FROM campaigns WHERE is_active = 1")
-    active_campaigns = cursor.fetchone()[0]
+        cursor.execute("SELECT COUNT(*) FROM campaigns WHERE is_active = 1")
+        active_campaigns = cursor.fetchone()[0]
 
-    cursor.execute('''
-        SELECT v.id, v.title, v.duration,
-               CASE 
-                   WHEN EXISTS (SELECT 1 FROM upload_tasks ut WHERE ut.video_id = v.id AND ut.status = 'completed') THEN 'uploaded'
-                   WHEN EXISTS (SELECT 1 FROM upload_tasks ut WHERE ut.video_id = v.id AND ut.status IN ('queued', 'processing')) THEN 'queued'
-                   ELSE v.status
-               END as status,
-               v.created_at, v.channel_id,
-               COALESCE(c.display_name, c.title, 'Kênh ngoài') as channel_name
-        FROM videos v
-        LEFT JOIN channels c ON v.channel_id = c.channel_id
-        ORDER BY v.id DESC LIMIT 50
-    ''')
-    recent_videos = [dict(r) for r in cursor.fetchall()]
-    for r in recent_videos:
-        ca = r.get("created_at") or ""
-        if ca.startswith("2026-11-30 01:"):
-            try:
-                from datetime import datetime, timedelta
-                dt = datetime.strptime(ca[:19], "%Y-%m-%d %H:%M:%S") + timedelta(hours=7)
-                r["created_at"] = dt.strftime("%Y-%m-%d %H:%M:%S")
-            except Exception:
-                pass
-
-    cursor.execute('''
-        SELECT ut.*, gp.name as gpm_profile_name, gp.tiktok_username, v.title as video_title
-        FROM upload_tasks ut
-        LEFT JOIN gpm_profiles gp ON ut.gpm_profile_id = gp.id
-        LEFT JOIN videos v ON ut.video_id = v.id
-        ORDER BY ut.id DESC LIMIT 50
-    ''')
-    recent_tasks = [dict(r) for r in cursor.fetchall()]
-    for t in recent_tasks:
-        for f in ("created_at", "uploaded_at"):
-            val = t.get(f) or ""
-            if val.startswith("2026-11-30 01:"):
+        cursor.execute('''
+            SELECT v.id, v.title, v.duration,
+                   CASE 
+                       WHEN EXISTS (SELECT 1 FROM upload_tasks ut WHERE ut.video_id = v.id AND ut.status = 'completed') THEN 'uploaded'
+                       WHEN EXISTS (SELECT 1 FROM upload_tasks ut WHERE ut.video_id = v.id AND ut.status IN ('queued', 'processing')) THEN 'queued'
+                       ELSE v.status
+                   END as status,
+                   v.created_at, v.channel_id,
+                   COALESCE(c.display_name, c.title, 'Kênh ngoài') as channel_name
+            FROM videos v
+            LEFT JOIN channels c ON v.channel_id = c.channel_id
+            ORDER BY v.id DESC LIMIT 50
+        ''')
+        recent_videos = [dict(r) for r in cursor.fetchall()]
+        for r in recent_videos:
+            ca = r.get("created_at") or ""
+            if ca.startswith("2026-11-30 01:"):
                 try:
                     from datetime import datetime, timedelta
-                    dt = datetime.strptime(val[:19], "%Y-%m-%d %H:%M:%S") + timedelta(hours=7)
-                    t[f] = dt.strftime("%Y-%m-%d %H:%M:%S")
+                    dt = datetime.strptime(ca[:19], "%Y-%m-%d %H:%M:%S") + timedelta(hours=7)
+                    r["created_at"] = dt.strftime("%Y-%m-%d %H:%M:%S")
                 except Exception:
                     pass
-    conn.close()
+
+        cursor.execute('''
+            SELECT ut.*, gp.name as gpm_profile_name, gp.tiktok_username, v.title as video_title
+            FROM upload_tasks ut
+            LEFT JOIN gpm_profiles gp ON ut.gpm_profile_id = gp.id
+            LEFT JOIN videos v ON ut.video_id = v.id
+            ORDER BY ut.id DESC LIMIT 50
+        ''')
+        recent_tasks = [dict(r) for r in cursor.fetchall()]
+        for t in recent_tasks:
+            for f in ("created_at", "uploaded_at"):
+                val = t.get(f) or ""
+                if val.startswith("2026-11-30 01:"):
+                    try:
+                        from datetime import datetime, timedelta
+                        dt = datetime.strptime(val[:19], "%Y-%m-%d %H:%M:%S") + timedelta(hours=7)
+                        t[f] = dt.strftime("%Y-%m-%d %H:%M:%S")
+                    except Exception:
+                        pass
+        conn.close()
+    finally:
+        conn.close()
 
     return {
         "status": "success",
@@ -2409,24 +2523,34 @@ def get_pipeline_status():
 
 @app.post("/api/pipeline/toggle-scheduler")
 def toggle_pipeline_scheduler():
-    if not scheduler.is_running:
-        check_active_license("Bật Tự Động Hóa Auto-Pilot")
-    if scheduler.is_running:
-        scheduler.stop()
-        log_event("WARNING", "Đã tạm dừng Background Automation Scheduler.")
-        running_flag = "0"
-        state = False
-    else:
-        scheduler.start()
-        log_event("INFO", f"Đã bật chạy Background Automation Scheduler ({scheduler.rss_interval_minutes}p/lần).")
-        running_flag = "1"
-        state = True
+    lock = getattr(scheduler, "_state_lock", None)
+    if lock is not None:
+        lock.acquire()
+    try:
+        if not scheduler.is_running:
+            check_active_license("Bật Tự Động Hóa Auto-Pilot")
+        if scheduler.is_running:
+            scheduler.stop()
+            log_event("WARNING", "Đã tạm dừng Background Automation Scheduler.")
+            running_flag = "0"
+            state = False
+        else:
+            scheduler.start()
+            log_event("INFO", f"Đã bật chạy Background Automation Scheduler ({scheduler.rss_interval_minutes}p/lần).")
+            running_flag = "1"
+            state = True
+    finally:
+        if lock is not None:
+            lock.release()
     try:
         conn = get_connection()
-        cursor = conn.cursor()
-        cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('scheduler_running', ?)", (running_flag,))
-        conn.commit()
-        conn.close()
+        try:
+            cursor = conn.cursor()
+            cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('scheduler_running', ?)", (running_flag,))
+            conn.commit()
+            conn.close()
+        finally:
+            conn.close()
     except Exception:
         pass
     return {"status": "success", "running": state, "scheduler_running": state}
@@ -2434,24 +2558,27 @@ def toggle_pipeline_scheduler():
 @app.post("/api/pipeline/retry-upload/{task_id}")
 def retry_upload_task(task_id: int):
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT id FROM upload_tasks WHERE id = ?", (task_id,))
-    if not cursor.fetchone():
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id FROM upload_tasks WHERE id = ?", (task_id,))
+        if not cursor.fetchone():
+            conn.close()
+            raise HTTPException(status_code=404, detail="Không tìm thấy tác vụ upload")
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        cursor.execute("""
+            UPDATE upload_tasks 
+            SET status = 'queued', 
+                scheduled_time = ?, 
+                retry_count = 0, 
+                retry_after = NULL, 
+                processing_started_at = NULL, 
+                error_message = NULL 
+            WHERE id = ?
+        """, (now_str, task_id))
+        conn.commit()
         conn.close()
-        raise HTTPException(status_code=404, detail="Không tìm thấy tác vụ upload")
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    cursor.execute("""
-        UPDATE upload_tasks 
-        SET status = 'queued', 
-            scheduled_time = ?, 
-            retry_count = 0, 
-            retry_after = NULL, 
-            processing_started_at = NULL, 
-            error_message = NULL 
-        WHERE id = ?
-    """, (now_str, task_id))
-    conn.commit()
-    conn.close()
+    finally:
+        conn.close()
     return {"status": "success", "message": f"Đã đưa tác vụ #{task_id} trở lại hàng đợi đăng bài ngay lập tức"}
 
 @app.post("/api/pipeline/process-uploads")
@@ -2537,106 +2664,109 @@ def cleanup_uploaded_files(retention_mode=None, custom_days=None):
     Dữ liệu SQLite (videos, upload_tasks, campaign_logs) được BẢO TỒN NGUYÊN VẸN để chống trùng lặp vĩnh viễn!
     """
     conn = get_connection()
-    cursor = conn.cursor()
+    try:
+        cursor = conn.cursor()
 
-    if retention_mode is None:
-        cursor.execute("SELECT value FROM settings WHERE key = 'cleanup_retention_mode'")
-        row = cursor.fetchone()
-        retention_mode = row["value"] if row else "7"
+        if retention_mode is None:
+            cursor.execute("SELECT value FROM settings WHERE key = 'cleanup_retention_mode'")
+            row = cursor.fetchone()
+            retention_mode = row["value"] if row else "7"
 
-    if retention_mode == "never":
+        if retention_mode == "never":
+            conn.close()
+            return {
+                "status": "success",
+                "files_deleted": 0,
+                "bytes_freed": 0,
+                "mb_freed": 0,
+                "cleaned_videos": 0,
+                "message": "Chế độ không bao giờ tự động xóa file đang được chọn"
+            }
+
+        if custom_days is None:
+            cursor.execute("SELECT value FROM settings WHERE key = 'cleanup_custom_days'")
+            row = cursor.fetchone()
+            custom_days = int(row["value"]) if (row and str(row["value"]).isdigit()) else 7
+
+        if retention_mode in ("0", "immediate"):
+            target_days = 0
+        elif retention_mode == "custom":
+            target_days = max(1, int(custom_days))
+        else:
+            try:
+                target_days = int(retention_mode)
+            except Exception:
+                target_days = 7
+
+        cursor.execute('''
+            SELECT v.id as video_id, MAX(ut.uploaded_at) as uploaded_at,
+                   v.download_path, v.rendered_path, v.title
+            FROM videos v
+            JOIN upload_tasks ut ON ut.video_id = v.id
+            WHERE ut.status = 'completed'
+              AND ut.uploaded_at IS NOT NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM upload_tasks ut2
+                  WHERE ut2.video_id = v.id
+                    AND ut2.status IN ('pending', 'queued', 'processing', 'retry')
+              )
+              AND (
+                (v.download_path IS NOT NULL AND v.download_path != '')
+                OR
+                (v.rendered_path IS NOT NULL AND v.rendered_path != '')
+              )
+            GROUP BY v.id
+        ''')
+        tasks = [dict(r) for r in cursor.fetchall()]
+
+        files_deleted = 0
+        bytes_freed = 0
+        cleaned_video_ids = set()
+        now = datetime.now()
+
+        for t in tasks:
+            uploaded_at_str = t["uploaded_at"]
+            try:
+                cleaned_str = str(uploaded_at_str).replace("T", " ").replace("Z", "")[:19]
+                task_time = datetime.strptime(cleaned_str, "%Y-%m-%d %H:%M:%S")
+            except Exception:
+                task_time = now
+
+            age_seconds = (now - task_time).total_seconds()
+            threshold_seconds = target_days * 86400
+
+            if age_seconds >= threshold_seconds:
+                v_id = t["video_id"]
+                dp = t.get("download_path")
+                rp = t.get("rendered_path")
+                removed_any = False
+
+                if dp and os.path.exists(dp):
+                    try:
+                        bytes_freed += os.path.getsize(dp)
+                        os.remove(dp)
+                        files_deleted += 1
+                        removed_any = True
+                    except Exception:
+                        pass
+
+                if rp and os.path.exists(rp):
+                    try:
+                        bytes_freed += os.path.getsize(rp)
+                        os.remove(rp)
+                        files_deleted += 1
+                        removed_any = True
+                    except Exception:
+                        pass
+
+                if removed_any or (dp and not os.path.exists(dp)) or (rp and not os.path.exists(rp)):
+                    cursor.execute("UPDATE videos SET download_path = '', rendered_path = '' WHERE id = ?", (v_id,))
+                    cleaned_video_ids.add(v_id)
+
+        conn.commit()
         conn.close()
-        return {
-            "status": "success",
-            "files_deleted": 0,
-            "bytes_freed": 0,
-            "mb_freed": 0,
-            "cleaned_videos": 0,
-            "message": "Chế độ không bao giờ tự động xóa file đang được chọn"
-        }
-
-    if custom_days is None:
-        cursor.execute("SELECT value FROM settings WHERE key = 'cleanup_custom_days'")
-        row = cursor.fetchone()
-        custom_days = int(row["value"]) if (row and str(row["value"]).isdigit()) else 7
-
-    if retention_mode in ("0", "immediate"):
-        target_days = 0
-    elif retention_mode == "custom":
-        target_days = max(1, int(custom_days))
-    else:
-        try:
-            target_days = int(retention_mode)
-        except Exception:
-            target_days = 7
-
-    cursor.execute('''
-        SELECT v.id as video_id, MAX(ut.uploaded_at) as uploaded_at,
-               v.download_path, v.rendered_path, v.title
-        FROM videos v
-        JOIN upload_tasks ut ON ut.video_id = v.id
-        WHERE ut.status = 'completed'
-          AND ut.uploaded_at IS NOT NULL
-          AND NOT EXISTS (
-              SELECT 1 FROM upload_tasks ut2
-              WHERE ut2.video_id = v.id
-                AND ut2.status IN ('pending', 'queued', 'processing', 'retry')
-          )
-          AND (
-            (v.download_path IS NOT NULL AND v.download_path != '')
-            OR
-            (v.rendered_path IS NOT NULL AND v.rendered_path != '')
-          )
-        GROUP BY v.id
-    ''')
-    tasks = [dict(r) for r in cursor.fetchall()]
-
-    files_deleted = 0
-    bytes_freed = 0
-    cleaned_video_ids = set()
-    now = datetime.now()
-
-    for t in tasks:
-        uploaded_at_str = t["uploaded_at"]
-        try:
-            cleaned_str = str(uploaded_at_str).replace("T", " ").replace("Z", "")[:19]
-            task_time = datetime.strptime(cleaned_str, "%Y-%m-%d %H:%M:%S")
-        except Exception:
-            task_time = now
-
-        age_seconds = (now - task_time).total_seconds()
-        threshold_seconds = target_days * 86400
-
-        if age_seconds >= threshold_seconds:
-            v_id = t["video_id"]
-            dp = t.get("download_path")
-            rp = t.get("rendered_path")
-            removed_any = False
-
-            if dp and os.path.exists(dp):
-                try:
-                    bytes_freed += os.path.getsize(dp)
-                    os.remove(dp)
-                    files_deleted += 1
-                    removed_any = True
-                except Exception:
-                    pass
-
-            if rp and os.path.exists(rp):
-                try:
-                    bytes_freed += os.path.getsize(rp)
-                    os.remove(rp)
-                    files_deleted += 1
-                    removed_any = True
-                except Exception:
-                    pass
-
-            if removed_any or (dp and not os.path.exists(dp)) or (rp and not os.path.exists(rp)):
-                cursor.execute("UPDATE videos SET download_path = '', rendered_path = '' WHERE id = ?", (v_id,))
-                cleaned_video_ids.add(v_id)
-
-    conn.commit()
-    conn.close()
+    finally:
+        conn.close()
 
     mb_freed = round(bytes_freed / (1024 * 1024), 2)
     if files_deleted > 0:
@@ -2661,10 +2791,13 @@ def cleanup_uploaded_files(retention_mode=None, custom_days=None):
 @app.get("/api/settings/cleanup")
 def get_cleanup_settings():
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT key, value FROM settings WHERE key IN ('cleanup_retention_mode', 'cleanup_custom_days')")
-    db_settings = dict(cursor.fetchall())
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT key, value FROM settings WHERE key IN ('cleanup_retention_mode', 'cleanup_custom_days')")
+        db_settings = dict(cursor.fetchall())
+        conn.close()
+    finally:
+        conn.close()
     return {
         "status": "success",
         "retention_mode": db_settings.get("cleanup_retention_mode", "7"),
@@ -2676,12 +2809,15 @@ def save_cleanup_settings(req: CleanupSettingsRequest):
     if req.custom_days is not None and (req.custom_days < 1 or req.custom_days > 3650):
         raise HTTPException(status_code=400, detail="Số ngày dọn dẹp tùy chỉnh phải từ 1 đến 3650 ngày!")
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('cleanup_retention_mode', ?)", (req.retention_mode,))
-    if req.custom_days is not None:
-        cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('cleanup_custom_days', ?)", (str(req.custom_days),))
-    conn.commit()
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('cleanup_retention_mode', ?)", (req.retention_mode,))
+        if req.custom_days is not None:
+            cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('cleanup_custom_days', ?)", (str(req.custom_days),))
+        conn.commit()
+        conn.close()
+    finally:
+        conn.close()
     log_event("INFO", f"Đã lưu chính sách dọn dẹp ổ đĩa: Chế độ '{req.retention_mode}' ({req.custom_days} ngày).")
     return {"status": "success", "message": "Đã lưu chính sách dọn dẹp ổ đĩa thành công"}
 
@@ -2695,10 +2831,13 @@ def trigger_pipeline_cleanup(req: Optional[TriggerCleanupRequest] = None):
 @app.get("/api/settings/download-filter")
 def get_download_filter_settings():
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT key, value FROM settings WHERE key IN ('download_min_duration', 'download_max_duration', 'download_include_shorts', 'download_include_longform')")
-    db_s = dict(cursor.fetchall())
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT key, value FROM settings WHERE key IN ('download_min_duration', 'download_max_duration', 'download_include_shorts', 'download_include_longform')")
+        db_s = dict(cursor.fetchall())
+        conn.close()
+    finally:
+        conn.close()
     return {
         "status": "success",
         "min_video_duration": int(db_s.get("download_min_duration", 180)),
@@ -2716,13 +2855,16 @@ def save_download_filter_settings(req: DownloadFilterSettingsRequest):
     if req.max_video_duration <= req.min_video_duration:
         raise HTTPException(status_code=400, detail="Thời lượng tối đa phải lớn hơn thời lượng tối thiểu!")
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('download_min_duration', ?)", (str(req.min_video_duration),))
-    cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('download_max_duration', ?)", (str(req.max_video_duration),))
-    cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('download_include_shorts', ?)", ("1" if req.include_shorts else "0",))
-    cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('download_include_longform', ?)", ("1" if req.include_longform else "0",))
-    conn.commit()
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('download_min_duration', ?)", (str(req.min_video_duration),))
+        cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('download_max_duration', ?)", (str(req.max_video_duration),))
+        cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('download_include_shorts', ?)", ("1" if req.include_shorts else "0",))
+        cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('download_include_longform', ?)", ("1" if req.include_longform else "0",))
+        conn.commit()
+        conn.close()
+    finally:
+        conn.close()
     log_event("INFO", f"Đã lưu bộ lọc tải video: shorts={req.include_shorts}, longform={req.include_longform}, min={req.min_video_duration}s, max={req.max_video_duration}s")
     return {"status": "success", "message": "Đã lưu bộ lọc thời lượng video thành công"}
 
@@ -2730,21 +2872,24 @@ def save_download_filter_settings(req: DownloadFilterSettingsRequest):
 @app.get("/api/campaigns")
 def list_campaigns():
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute('''
-        SELECT cp.*,
-               COALESCE(c.display_name, c.title, cp.channel_id) as channel_name,
-               gp.name as gpm_profile_name,
-               gp.tiktok_username
-        FROM campaigns cp
-        LEFT JOIN channels c ON cp.channel_id = c.channel_id
-        LEFT JOIN gpm_profiles gp ON cp.gpm_profile_id = gp.id
-        ORDER BY cp.id DESC
-    ''')
-    rows = [dict(r) for r in cursor.fetchall()]
-    cursor.execute("SELECT key, value FROM settings WHERE key IN ('default_download_dir', 'default_render_dir')")
-    s_map = dict(cursor.fetchall())
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute('''
+            SELECT cp.*,
+                   COALESCE(c.display_name, c.title, cp.channel_id) as channel_name,
+                   gp.name as gpm_profile_name,
+                   gp.tiktok_username
+            FROM campaigns cp
+            LEFT JOIN channels c ON cp.channel_id = c.channel_id
+            LEFT JOIN gpm_profiles gp ON cp.gpm_profile_id = gp.id
+            ORDER BY cp.id DESC
+        ''')
+        rows = [dict(r) for r in cursor.fetchall()]
+        cursor.execute("SELECT key, value FROM settings WHERE key IN ('default_download_dir', 'default_render_dir')")
+        s_map = dict(cursor.fetchall())
+        conn.close()
+    finally:
+        conn.close()
 
     appdata_dl = str(DEFAULT_DOWNLOADS_DIR).replace("\\", "/")
     appdata_rd = str(DEFAULT_RENDERED_DIR).replace("\\", "/")
@@ -2844,180 +2989,186 @@ def create_campaign(req: CreateCampaignRequest):
         raise HTTPException(status_code=400, detail="Âm lượng nhạc nền BGM phải từ 0.0 đến 1.0!")
 
     conn = get_connection()
-    cursor = conn.cursor()
+    try:
+        cursor = conn.cursor()
 
-    # Kiểm tra xem kênh YouTube hoặc Profile đã được dùng trong chiến dịch đang tồn tại hay chưa
-    cursor.execute("SELECT id, name, channel_id, channel_ids, gpm_profile_id, gpm_profile_ids, warmup_only FROM campaigns")
-    for row in cursor.fetchall():
-        r_name = row["name"] or f"Chiến dịch #{row['id']}"
-        # Check channels (chỉ khi không phải warmup-only)
-        if not is_warmup_only:
-            r_chs = []
-            if row["channel_ids"]:
+        # Kiểm tra xem kênh YouTube hoặc Profile đã được dùng trong chiến dịch đang tồn tại hay chưa
+        cursor.execute("SELECT id, name, channel_id, channel_ids, gpm_profile_id, gpm_profile_ids, warmup_only FROM campaigns")
+        for row in cursor.fetchall():
+            r_name = row["name"] or f"Chiến dịch #{row['id']}"
+            # Check channels (chỉ khi không phải warmup-only)
+            if not is_warmup_only:
+                r_chs = []
+                if row["channel_ids"]:
+                    try:
+                        r_chs = json.loads(row["channel_ids"])
+                    except Exception:
+                        r_chs = [row["channel_id"]] if row["channel_id"] else []
+                elif row["channel_id"]:
+                    r_chs = [row["channel_id"]]
+                r_chs_clean = [str(x).strip() for x in r_chs if x]
+                for ch in ch_ids:
+                    if ch and str(ch).strip() in r_chs_clean:
+                        conn.close()
+                        raise HTTPException(status_code=400, detail=f"Kênh YouTube '{ch}' đã được gán vào '{r_name}'. Vui lòng chọn kênh khác hoặc xóa chiến dịch cũ để sử dụng lại!")
+
+            # Check GPM profiles
+            r_gpms = []
+            if row["gpm_profile_ids"]:
                 try:
-                    r_chs = json.loads(row["channel_ids"])
+                    r_gpms = json.loads(row["gpm_profile_ids"])
                 except Exception:
-                    r_chs = [row["channel_id"]] if row["channel_id"] else []
-            elif row["channel_id"]:
-                r_chs = [row["channel_id"]]
-            r_chs_clean = [str(x).strip() for x in r_chs if x]
-            for ch in ch_ids:
-                if ch and str(ch).strip() in r_chs_clean:
+                    r_gpms = [row["gpm_profile_id"]] if row["gpm_profile_id"] else []
+            elif row["gpm_profile_id"]:
+                r_gpms = [row["gpm_profile_id"]]
+            r_gpms_clean = [str(x).strip() for x in r_gpms if x is not None]
+            for gp in gpm_ids:
+                if gp is not None and str(gp).strip() in r_gpms_clean:
                     conn.close()
-                    raise HTTPException(status_code=400, detail=f"Kênh YouTube '{ch}' đã được gán vào '{r_name}'. Vui lòng chọn kênh khác hoặc xóa chiến dịch cũ để sử dụng lại!")
+                    raise HTTPException(status_code=400, detail=f"Tài khoản profile #{gp} đã được gán vào '{r_name}'. Vui lòng chọn profile khác hoặc xóa chiến dịch cũ để sử dụng lại!")
 
-        # Check GPM profiles
-        r_gpms = []
-        if row["gpm_profile_ids"]:
+        main_ch = ch_ids[0] if ch_ids else ""
+        main_gpm = gpm_ids[0] if gpm_ids else None
+
+        # Validate daily_limit: can't be smaller than 1 and must be positive integer
+        safe_daily_limit = max(1, int(req.daily_limit or 1))
+        safe_schedule = sanitize_campaign_schedule(req.post_schedule)
+
+        cursor.execute('''
+            INSERT INTO campaigns (
+                name, source_mode, local_folder_path, target_platforms, youtube_profile_ids, facebook_profile_ids,
+                channel_id, gpm_profile_id, channel_ids, gpm_profile_ids,
+                distribution_mode, download_dir, render_dir, subtitle_enabled,
+                subtitle_style, aspect_ratio, preset_name, video_duration,
+                speed_factor, flip_horizontal, daily_limit, post_schedule,
+                post_frequency, post_interval_days, post_days_of_week,
+                random_delay_minutes, warmup_mode, ai_provider, ai_model,
+                min_video_duration, max_video_duration, add_part_label, clips_per_video,
+                bgm_folder, bgm_volume, is_active, min_post_interval_minutes,
+                include_shorts, include_longform, shorts_keep_original, disable_subtitle_for_shorts, subtitle_position,
+                auto_engagement_enabled, auto_pin_comment, pin_comment_delay_mins,
+                auto_reply_comments, reply_comments_delay_mins,
+                narration_enabled, narration_language, voice_gender, narration_style, disable_narration_for_shorts, keep_original_script_for_shorts, ken_burns_enabled, endcard_enabled, use_ai_images, image_style, visual_source, ai_image_model, ai_video_model, stock_provider, auto_upload,
+                tts_engine, elevenlabs_voice_id, elevenlabs_model,
+                split_source_type, split_folder, split_keywords, split_provider,
+                warmup_only, warmup_duration_mins
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ''', (
+            req.name,
+            source_mode,
+            local_folder,
+            req.target_platforms or 'tiktok',
+            req.youtube_profile_ids or '',
+            req.facebook_profile_ids or '',
+            main_ch,
+            main_gpm,
+            json.dumps(ch_ids),
+            json.dumps(gpm_ids),
+            req.distribution_mode or 'round_robin',
+            req.download_dir or '',
+            req.render_dir or '',
+            1 if req.subtitle_enabled else 0,
+            req.subtitle_style or 'karaoke_yellow',
+            req.aspect_ratio or '9:16_blur',
+            req.preset_name or 'TikTok Beta Chuẩn 9:16',
+            req.video_duration or 65,
+            req.speed_factor or 1.03,
+            1 if req.flip_horizontal else 0,
+            safe_daily_limit,
+            safe_schedule,
+            req.post_frequency or 'daily',
+            req.post_interval_days or 1,
+            req.post_days_of_week or 'mon,tue,wed,thu,fri,sat,sun',
+            req.random_delay_minutes if req.random_delay_minutes is not None else 10,
+            1 if req.warmup_mode else 0,
+            req.ai_provider or 'default',
+            req.ai_model or 'default',
+            req.min_video_duration,
+            req.max_video_duration,
+            1 if req.add_part_label != 0 else 0,
+            req.clips_per_video or 3,
+            req.bgm_folder or '',
+            float(req.bgm_volume) if req.bgm_volume is not None else 0.15,
+            1 if req.is_active else 0,
+            req.min_post_interval_minutes,
+            1 if req.include_shorts != 0 else 0,
+            1 if req.include_longform != 0 else 0,
+            1 if req.shorts_keep_original is None or req.shorts_keep_original != 0 else 0,
+            1 if req.disable_subtitle_for_shorts else 0,
+            req.subtitle_position or 'center',
+            1 if req.auto_engagement_enabled else 0,
+            1 if req.auto_pin_comment != 0 else 0,
+            req.pin_comment_delay_mins or 3,
+            1 if req.auto_reply_comments != 0 else 0,
+            req.reply_comments_delay_mins or 20,
+            1 if req.narration_enabled else 0,
+            req.narration_language or "original",
+            req.voice_gender or "male",
+            req.narration_style or "giat_gan",
+            1 if req.disable_narration_for_shorts is None or req.disable_narration_for_shorts else 0,
+            1 if req.keep_original_script_for_shorts is None or req.keep_original_script_for_shorts else 0,
+            1 if req.ken_burns_enabled is None or req.ken_burns_enabled else 0,
+            1 if req.endcard_enabled is None or req.endcard_enabled else 0,
+            1 if req.use_ai_images else 0,
+            req.image_style or 'cinematic',
+            req.visual_source or 'ai',
+            req.ai_image_model or 'flux',
+            req.ai_video_model or 'fal_ltx',
+            req.stock_provider or 'all',
+            1 if (req.auto_upload is None or req.auto_upload != 0) else 0,
+            req.tts_engine or 'edge-tts',
+            req.elevenlabs_voice_id or None,
+            req.elevenlabs_model or 'eleven_multilingual_v2',
+            req.split_source_type or 'local',
+            req.split_folder or 'data/gameplay',
+            req.split_keywords or 'minecraft parkour, satisfying asmr, subway surfers',
+            req.split_provider or 'all',
+            1 if req.warmup_only else 0,
+            req.warmup_duration_mins or 10
+        ))
+        campaign_id = cursor.lastrowid
+        # Persist last used download/render dirs in settings table for future campaigns
+        if req.download_dir:
+            clean_dl = req.download_dir.strip().replace("\\", "/")
+            cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('default_download_dir', ?)", (clean_dl,))
             try:
-                r_gpms = json.loads(row["gpm_profile_ids"])
+                os.makedirs(clean_dl, exist_ok=True)
             except Exception:
-                r_gpms = [row["gpm_profile_id"]] if row["gpm_profile_id"] else []
-        elif row["gpm_profile_id"]:
-            r_gpms = [row["gpm_profile_id"]]
-        r_gpms_clean = [str(x).strip() for x in r_gpms if x is not None]
-        for gp in gpm_ids:
-            if gp is not None and str(gp).strip() in r_gpms_clean:
-                conn.close()
-                raise HTTPException(status_code=400, detail=f"Tài khoản profile #{gp} đã được gán vào '{r_name}'. Vui lòng chọn profile khác hoặc xóa chiến dịch cũ để sử dụng lại!")
-
-    main_ch = ch_ids[0] if ch_ids else ""
-    main_gpm = gpm_ids[0] if gpm_ids else None
-
-    # Validate daily_limit: can't be smaller than 1 and must be positive integer
-    safe_daily_limit = max(1, int(req.daily_limit or 1))
-    safe_schedule = sanitize_campaign_schedule(req.post_schedule)
-
-    cursor.execute('''
-        INSERT INTO campaigns (
-            name, source_mode, local_folder_path, target_platforms, youtube_profile_ids, facebook_profile_ids,
-            channel_id, gpm_profile_id, channel_ids, gpm_profile_ids,
-            distribution_mode, download_dir, render_dir, subtitle_enabled,
-            subtitle_style, aspect_ratio, preset_name, video_duration,
-            speed_factor, flip_horizontal, daily_limit, post_schedule,
-            post_frequency, post_interval_days, post_days_of_week,
-            random_delay_minutes, warmup_mode, ai_provider, ai_model,
-            min_video_duration, max_video_duration, add_part_label, clips_per_video,
-            bgm_folder, bgm_volume, is_active, min_post_interval_minutes,
-            include_shorts, include_longform, shorts_keep_original, disable_subtitle_for_shorts, subtitle_position,
-            auto_engagement_enabled, auto_pin_comment, pin_comment_delay_mins,
-            auto_reply_comments, reply_comments_delay_mins,
-            narration_enabled, narration_language, voice_gender, narration_style, disable_narration_for_shorts, keep_original_script_for_shorts, ken_burns_enabled, endcard_enabled, use_ai_images, image_style, visual_source, ai_image_model, ai_video_model, stock_provider, auto_upload,
-            tts_engine, elevenlabs_voice_id, elevenlabs_model,
-            split_source_type, split_folder, split_keywords, split_provider,
-            warmup_only, warmup_duration_mins
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ''', (
-        req.name,
-        source_mode,
-        local_folder,
-        req.target_platforms or 'tiktok',
-        req.youtube_profile_ids or '',
-        req.facebook_profile_ids or '',
-        main_ch,
-        main_gpm,
-        json.dumps(ch_ids),
-        json.dumps(gpm_ids),
-        req.distribution_mode or 'round_robin',
-        req.download_dir or '',
-        req.render_dir or '',
-        1 if req.subtitle_enabled else 0,
-        req.subtitle_style or 'karaoke_yellow',
-        req.aspect_ratio or '9:16_blur',
-        req.preset_name or 'TikTok Beta Chuẩn 9:16',
-        req.video_duration or 65,
-        req.speed_factor or 1.03,
-        1 if req.flip_horizontal else 0,
-        safe_daily_limit,
-        safe_schedule,
-        req.post_frequency or 'daily',
-        req.post_interval_days or 1,
-        req.post_days_of_week or 'mon,tue,wed,thu,fri,sat,sun',
-        req.random_delay_minutes if req.random_delay_minutes is not None else 10,
-        1 if req.warmup_mode else 0,
-        req.ai_provider or 'default',
-        req.ai_model or 'default',
-        req.min_video_duration,
-        req.max_video_duration,
-        1 if req.add_part_label != 0 else 0,
-        req.clips_per_video or 3,
-        req.bgm_folder or '',
-        float(req.bgm_volume) if req.bgm_volume is not None else 0.15,
-        1 if req.is_active else 0,
-        req.min_post_interval_minutes,
-        1 if req.include_shorts != 0 else 0,
-        1 if req.include_longform != 0 else 0,
-        1 if req.shorts_keep_original is None or req.shorts_keep_original != 0 else 0,
-        1 if req.disable_subtitle_for_shorts else 0,
-        req.subtitle_position or 'center',
-        1 if req.auto_engagement_enabled else 0,
-        1 if req.auto_pin_comment != 0 else 0,
-        req.pin_comment_delay_mins or 3,
-        1 if req.auto_reply_comments != 0 else 0,
-        req.reply_comments_delay_mins or 20,
-        1 if req.narration_enabled else 0,
-        req.narration_language or "original",
-        req.voice_gender or "male",
-        req.narration_style or "giat_gan",
-        1 if req.disable_narration_for_shorts is None or req.disable_narration_for_shorts else 0,
-        1 if req.keep_original_script_for_shorts is None or req.keep_original_script_for_shorts else 0,
-        1 if req.ken_burns_enabled is None or req.ken_burns_enabled else 0,
-        1 if req.endcard_enabled is None or req.endcard_enabled else 0,
-        1 if req.use_ai_images else 0,
-        req.image_style or 'cinematic',
-        req.visual_source or 'ai',
-        req.ai_image_model or 'flux',
-        req.ai_video_model or 'fal_ltx',
-        req.stock_provider or 'all',
-        1 if (req.auto_upload is None or req.auto_upload != 0) else 0,
-        req.tts_engine or 'edge-tts',
-        req.elevenlabs_voice_id or None,
-        req.elevenlabs_model or 'eleven_multilingual_v2',
-        req.split_source_type or 'local',
-        req.split_folder or 'data/gameplay',
-        req.split_keywords or 'minecraft parkour, satisfying asmr, subway surfers',
-        req.split_provider or 'all',
-        1 if req.warmup_only else 0,
-        req.warmup_duration_mins or 10
-    ))
-    campaign_id = cursor.lastrowid
-    # Persist last used download/render dirs in settings table for future campaigns
-    if req.download_dir:
-        clean_dl = req.download_dir.strip().replace("\\", "/")
-        cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('default_download_dir', ?)", (clean_dl,))
-        try:
-            os.makedirs(clean_dl, exist_ok=True)
-        except Exception:
-            pass
-    if req.render_dir:
-        clean_rd = req.render_dir.strip().replace("\\", "/")
-        cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('default_render_dir', ?)", (clean_rd,))
-        try:
-            os.makedirs(clean_rd, exist_ok=True)
-        except Exception:
-            pass
-    conn.commit()
-    conn.close()
+                pass
+        if req.render_dir:
+            clean_rd = req.render_dir.strip().replace("\\", "/")
+            cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('default_render_dir', ?)", (clean_rd,))
+            try:
+                os.makedirs(clean_rd, exist_ok=True)
+            except Exception:
+                pass
+        conn.commit()
+        conn.close()
+    finally:
+        conn.close()
     log_campaign_event(campaign_id, "INFO", "system", f"Khởi tạo chiến dịch: '{req.name}' ({len(ch_ids)} kênh -> {len(gpm_ids)} nick GPM)")
     return {"status": "success", "id": campaign_id, "channels_count": len(ch_ids), "profiles_count": len(gpm_ids)}
 
 @app.get("/api/campaigns/{campaign_id}")
 def get_campaign(campaign_id: int):
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute('''
-        SELECT cp.*,
-               COALESCE(c.display_name, c.title, cp.channel_id) as channel_name,
-               gp.name as gpm_profile_name,
-               gp.tiktok_username
-        FROM campaigns cp
-        LEFT JOIN channels c ON cp.channel_id = c.channel_id
-        LEFT JOIN gpm_profiles gp ON cp.gpm_profile_id = gp.id
-        WHERE cp.id = ?
-    ''', (campaign_id,))
-    row = cursor.fetchone()
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute('''
+            SELECT cp.*,
+                   COALESCE(c.display_name, c.title, cp.channel_id) as channel_name,
+                   gp.name as gpm_profile_name,
+                   gp.tiktok_username
+            FROM campaigns cp
+            LEFT JOIN channels c ON cp.channel_id = c.channel_id
+            LEFT JOIN gpm_profiles gp ON cp.gpm_profile_id = gp.id
+            WHERE cp.id = ?
+        ''', (campaign_id,))
+        row = cursor.fetchone()
+        conn.close()
+    finally:
+        conn.close()
     if not row:
         raise HTTPException(status_code=404, detail="Không tìm thấy chiến dịch")
     r = dict(row)
@@ -3045,10 +3196,13 @@ def get_campaign(campaign_id: int):
     # Lấy cấu hình thư mục mặc định toàn cục
     try:
         conn_s = get_connection()
-        cur_s = conn_s.cursor()
-        cur_s.execute("SELECT key, value FROM settings WHERE key IN ('default_download_dir', 'default_render_dir')")
-        s_map = dict(cur_s.fetchall())
-        conn_s.close()
+        try:
+            cur_s = conn_s.cursor()
+            cur_s.execute("SELECT key, value FROM settings WHERE key IN ('default_download_dir', 'default_render_dir')")
+            s_map = dict(cur_s.fetchall())
+            conn_s.close()
+        finally:
+            conn_s.close()
     except Exception:
         s_map = {}
 
@@ -3074,263 +3228,285 @@ def get_campaign(campaign_id: int):
     return r
 
 @app.put("/api/campaigns/{campaign_id}")
-def update_campaign(campaign_id: int, req: CreateCampaignRequest):
+def update_campaign(campaign_id: int, req: CreateCampaignRequest, bg_tasks: BackgroundTasks = None):
     check_active_license("Chỉnh Sửa Chiến Dịch")
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT id, name FROM campaigns WHERE id = ?", (campaign_id,))
-    existing = cursor.fetchone()
-    if not existing:
-        conn.close()
-        raise HTTPException(status_code=404, detail="Không tìm thấy chiến dịch để cập nhật")
-
-    if not req.name or not req.name.strip():
-        conn.close()
-        raise HTTPException(status_code=400, detail="Tên chiến dịch không được để trống!")
-    source_mode = "youtube"
-    local_folder = ""
-    is_warmup_only = (req.warmup_only == 1)
-    ch_ids = req.channel_ids if req.channel_ids else ([req.channel_id] if req.channel_id else [])
-    gpm_ids = req.gpm_profile_ids if req.gpm_profile_ids else ([req.gpm_profile_id] if req.gpm_profile_id else [])
-
-    if is_warmup_only:
-        ch_ids = []  # Chế độ thuần warm-up nuôi nick: không cần kênh YouTube
-        if not gpm_ids:
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id, name FROM campaigns WHERE id = ?", (campaign_id,))
+        existing = cursor.fetchone()
+        if not existing:
             conn.close()
-            raise HTTPException(status_code=400, detail="Chế độ Chỉ Warm-up (Nuôi Nick) yêu cầu chọn ít nhất một Profile GPM!")
-    else:
-        if not ch_ids:
-            conn.close()
-            raise HTTPException(status_code=400, detail="Vui lòng chọn ít nhất một kênh YouTube nguồn!")
-        if (req.auto_upload is None or req.auto_upload != 0) and not gpm_ids:
-            conn.close()
-            raise HTTPException(status_code=400, detail="Vui lòng chọn ít nhất một Profile GPMLogin đích (hoặc bỏ chọn 'Tự động tải lên TikTok' nếu chỉ muốn render video)!")
-    if req.min_video_duration is not None and req.max_video_duration is not None:
-        if req.min_video_duration >= req.max_video_duration:
-            conn.close()
-            raise HTTPException(status_code=400, detail="Thời lượng cắt tối thiểu phải nhỏ hơn thời lượng tối đa!")
-    if req.clips_per_video is not None and (req.clips_per_video < 1 or req.clips_per_video > 20):
-        conn.close()
-        raise HTTPException(status_code=400, detail="Số đoạn cắt mỗi video phải từ 1 đến 20!")
-    if req.bgm_volume is not None and (req.bgm_volume < 0.0 or req.bgm_volume > 1.0):
-        conn.close()
-        raise HTTPException(status_code=400, detail="Âm lượng nhạc nền BGM phải từ 0.0 đến 1.0!")
+            raise HTTPException(status_code=404, detail="Không tìm thấy chiến dịch để cập nhật")
 
-    # Kiểm tra xem kênh YouTube hoặc Profile đã được dùng trong chiến dịch khác hay chưa
-    cursor.execute("SELECT id, name, channel_id, channel_ids, gpm_profile_id, gpm_profile_ids FROM campaigns WHERE id != ?", (campaign_id,))
-    for row in cursor.fetchall():
-        r_name = row["name"] or f"Chiến dịch #{row['id']}"
-        # Check channels
-        if not is_warmup_only:
-            r_chs = []
-            if row["channel_ids"]:
-                try:
-                    r_chs = json.loads(row["channel_ids"])
-                except Exception:
-                    r_chs = [row["channel_id"]] if row["channel_id"] else []
-            elif row["channel_id"]:
-                r_chs = [row["channel_id"]]
-            r_chs_clean = [str(x).strip() for x in r_chs if x]
-            for ch in ch_ids:
-                if ch and str(ch).strip() in r_chs_clean:
-                    conn.close()
-                    raise HTTPException(status_code=400, detail=f"Kênh YouTube '{ch}' đã được gán vào '{r_name}'. Vui lòng chọn kênh khác hoặc xóa chiến dịch cũ để sử dụng lại!")
+        if not req.name or not req.name.strip():
+            conn.close()
+            raise HTTPException(status_code=400, detail="Tên chiến dịch không được để trống!")
+        source_mode = "youtube"
+        local_folder = ""
+        is_warmup_only = (req.warmup_only == 1)
+        ch_ids = req.channel_ids if req.channel_ids else ([req.channel_id] if req.channel_id else [])
+        gpm_ids = req.gpm_profile_ids if req.gpm_profile_ids else ([req.gpm_profile_id] if req.gpm_profile_id else [])
 
-        # Check GPM profiles
-        r_gpms = []
-        if row["gpm_profile_ids"]:
-            try:
-                r_gpms = json.loads(row["gpm_profile_ids"])
-            except Exception:
-                r_gpms = [row["gpm_profile_id"]] if row["gpm_profile_id"] else []
-        elif row["gpm_profile_id"]:
-            r_gpms = [row["gpm_profile_id"]]
-        r_gpms_clean = [str(x).strip() for x in r_gpms if x is not None]
-        for gp in gpm_ids:
-            if gp is not None and str(gp).strip() in r_gpms_clean:
+        if is_warmup_only:
+            ch_ids = []  # Chế độ thuần warm-up nuôi nick: không cần kênh YouTube
+            if not gpm_ids:
                 conn.close()
-                raise HTTPException(status_code=400, detail=f"Tài khoản profile #{gp} đã được gán vào '{r_name}'. Vui lòng chọn profile khác hoặc xóa chiến dịch cũ để sử dụng lại!")
+                raise HTTPException(status_code=400, detail="Chế độ Chỉ Warm-up (Nuôi Nick) yêu cầu chọn ít nhất một Profile GPM!")
+        else:
+            if not ch_ids:
+                conn.close()
+                raise HTTPException(status_code=400, detail="Vui lòng chọn ít nhất một kênh YouTube nguồn!")
+            if (req.auto_upload is None or req.auto_upload != 0) and not gpm_ids:
+                conn.close()
+                raise HTTPException(status_code=400, detail="Vui lòng chọn ít nhất một Profile GPMLogin đích (hoặc bỏ chọn 'Tự động tải lên TikTok' nếu chỉ muốn render video)!")
+        if req.min_video_duration is not None and req.max_video_duration is not None:
+            if req.min_video_duration >= req.max_video_duration:
+                conn.close()
+                raise HTTPException(status_code=400, detail="Thời lượng cắt tối thiểu phải nhỏ hơn thời lượng tối đa!")
+        if req.clips_per_video is not None and (req.clips_per_video < 1 or req.clips_per_video > 20):
+            conn.close()
+            raise HTTPException(status_code=400, detail="Số đoạn cắt mỗi video phải từ 1 đến 20!")
+        if req.bgm_volume is not None and (req.bgm_volume < 0.0 or req.bgm_volume > 1.0):
+            conn.close()
+            raise HTTPException(status_code=400, detail="Âm lượng nhạc nền BGM phải từ 0.0 đến 1.0!")
 
-    main_ch = ch_ids[0] if ch_ids else ""
-    main_gpm = gpm_ids[0] if gpm_ids else None
+        # Kiểm tra xem kênh YouTube hoặc Profile đã được dùng trong chiến dịch khác hay chưa
+        cursor.execute("SELECT id, name, channel_id, channel_ids, gpm_profile_id, gpm_profile_ids FROM campaigns WHERE id != ?", (campaign_id,))
+        for row in cursor.fetchall():
+            r_name = row["name"] or f"Chiến dịch #{row['id']}"
+            # Check channels
+            if not is_warmup_only:
+                r_chs = []
+                if row["channel_ids"]:
+                    try:
+                        r_chs = json.loads(row["channel_ids"])
+                    except Exception:
+                        r_chs = [row["channel_id"]] if row["channel_id"] else []
+                elif row["channel_id"]:
+                    r_chs = [row["channel_id"]]
+                r_chs_clean = [str(x).strip() for x in r_chs if x]
+                for ch in ch_ids:
+                    if ch and str(ch).strip() in r_chs_clean:
+                        conn.close()
+                        raise HTTPException(status_code=400, detail=f"Kênh YouTube '{ch}' đã được gán vào '{r_name}'. Vui lòng chọn kênh khác hoặc xóa chiến dịch cũ để sử dụng lại!")
 
-    # Validate daily_limit: can't be smaller than 1 and must be positive integer
-    safe_daily_limit = max(1, int(req.daily_limit or 1))
-    safe_schedule = sanitize_campaign_schedule(req.post_schedule)
+            # Check GPM profiles
+            r_gpms = []
+            if row["gpm_profile_ids"]:
+                try:
+                    r_gpms = json.loads(row["gpm_profile_ids"])
+                except Exception:
+                    r_gpms = [row["gpm_profile_id"]] if row["gpm_profile_id"] else []
+            elif row["gpm_profile_id"]:
+                r_gpms = [row["gpm_profile_id"]]
+            r_gpms_clean = [str(x).strip() for x in r_gpms if x is not None]
+            for gp in gpm_ids:
+                if gp is not None and str(gp).strip() in r_gpms_clean:
+                    conn.close()
+                    raise HTTPException(status_code=400, detail=f"Tài khoản profile #{gp} đã được gán vào '{r_name}'. Vui lòng chọn profile khác hoặc xóa chiến dịch cũ để sử dụng lại!")
 
-    cursor.execute('''
-        UPDATE campaigns SET
-            name = ?,
-            source_mode = ?,
-            local_folder_path = ?,
-            target_platforms = ?,
-            youtube_profile_ids = ?,
-            facebook_profile_ids = ?,
-            channel_id = ?,
-            gpm_profile_id = ?,
-            channel_ids = ?,
-            gpm_profile_ids = ?,
-            distribution_mode = ?,
-            download_dir = ?,
-            render_dir = ?,
-            subtitle_enabled = ?,
-            subtitle_style = ?,
-            aspect_ratio = ?,
-            preset_name = ?,
-            video_duration = ?,
-            speed_factor = ?,
-            flip_horizontal = ?,
-            daily_limit = ?,
-            post_schedule = ?,
-            post_frequency = ?,
-            post_interval_days = ?,
-            post_days_of_week = ?,
-            random_delay_minutes = ?,
-            warmup_mode = ?,
-            ai_provider = ?,
-            ai_model = ?,
-            min_video_duration = ?,
-            max_video_duration = ?,
-            add_part_label = ?,
-            clips_per_video = ?,
-            bgm_folder = ?,
-            bgm_volume = ?,
-            min_post_interval_minutes = ?,
-            include_shorts = ?,
-            include_longform = ?,
-            shorts_keep_original = ?,
-            disable_subtitle_for_shorts = ?,
-            subtitle_position = ?,
-            auto_engagement_enabled = ?,
-            auto_pin_comment = ?,
-            pin_comment_delay_mins = ?,
-            auto_reply_comments = ?,
-            reply_comments_delay_mins = ?,
-            narration_enabled = ?,
-            narration_language = ?,
-            voice_gender = ?,
-            narration_style = ?,
-            disable_narration_for_shorts = ?,
-            keep_original_script_for_shorts = ?,
-            ken_burns_enabled = ?,
-            endcard_enabled = ?,
-            use_ai_images = ?,
-            image_style = ?,
-            visual_source = ?,
-            ai_image_model = ?,
-            ai_video_model = ?,
-            stock_provider = ?,
-            auto_upload = ?,
-            tts_engine = ?,
-            elevenlabs_voice_id = ?,
-            elevenlabs_model = ?,
-            split_source_type = ?,
-            split_folder = ?,
-            split_keywords = ?,
-            split_provider = ?,
-            warmup_only = ?,
-            warmup_duration_mins = ?
-        WHERE id = ?
-    ''', (
-        req.name,
-        source_mode,
-        local_folder,
-        req.target_platforms or "tiktok",
-        req.youtube_profile_ids or "",
-        req.facebook_profile_ids or "",
-        main_ch,
-        main_gpm,
-        json.dumps(ch_ids),
-        json.dumps(gpm_ids),
-        req.distribution_mode or 'round_robin',
-        req.download_dir or '',
-        req.render_dir or '',
-        1 if req.subtitle_enabled else 0,
-        req.subtitle_style or 'karaoke_yellow',
-        req.aspect_ratio or '9:16_blur',
-        req.preset_name or 'TikTok Beta Chuẩn 9:16',
-        req.video_duration or 65,
-        req.speed_factor or 1.03,
-        1 if req.flip_horizontal else 0,
-        safe_daily_limit,
-        safe_schedule,
-        req.post_frequency or 'daily',
-        req.post_interval_days or 1,
-        req.post_days_of_week or 'mon,tue,wed,thu,fri,sat,sun',
-        req.random_delay_minutes if req.random_delay_minutes is not None else 10,
-        1 if req.warmup_mode else 0,
-        req.ai_provider or 'default',
-        req.ai_model or 'default',
-        req.min_video_duration,
-        req.max_video_duration,
-        1 if req.add_part_label != 0 else 0,
-        req.clips_per_video or 3,
-        req.bgm_folder or '',
-        float(req.bgm_volume) if req.bgm_volume is not None else 0.15,
-        req.min_post_interval_minutes,
-        1 if req.include_shorts != 0 else 0,
-        1 if req.include_longform != 0 else 0,
-        1 if req.shorts_keep_original is None or req.shorts_keep_original != 0 else 0,
-        1 if req.disable_subtitle_for_shorts else 0,
-        req.subtitle_position or 'center',
-        1 if req.auto_engagement_enabled else 0,
-        1 if req.auto_pin_comment != 0 else 0,
-        req.pin_comment_delay_mins or 3,
-        1 if req.auto_reply_comments != 0 else 0,
-        req.reply_comments_delay_mins or 20,
-        1 if req.narration_enabled else 0,
-        req.narration_language or "original",
-        req.voice_gender or "male",
-        req.narration_style or "giat_gan",
-        1 if req.disable_narration_for_shorts is None or req.disable_narration_for_shorts else 0,
-        1 if req.keep_original_script_for_shorts is None or req.keep_original_script_for_shorts else 0,
-        1 if req.ken_burns_enabled is None or req.ken_burns_enabled else 0,
-        1 if req.endcard_enabled is None or req.endcard_enabled else 0,
-        1 if req.use_ai_images else 0,
-        req.image_style or 'cinematic',
-        req.visual_source or 'ai',
-        req.ai_image_model or 'flux',
-        req.ai_video_model or 'fal_ltx',
-        req.stock_provider or 'all',
-        1 if (req.auto_upload is None or req.auto_upload != 0) else 0,
-        req.tts_engine or 'edge-tts',
-        req.elevenlabs_voice_id or None,
-        req.elevenlabs_model or 'eleven_multilingual_v2',
-        req.split_source_type or 'local',
-        req.split_folder or 'data/gameplay',
-        req.split_keywords or 'minecraft parkour, satisfying asmr, subway surfers',
-        req.split_provider or 'all',
-        1 if req.warmup_only else 0,
-        req.warmup_duration_mins or 10,
-        campaign_id
-    ))
-    if req.download_dir:
-        clean_dl = req.download_dir.strip().replace("\\", "/")
-        cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('default_download_dir', ?)", (clean_dl,))
-        try:
-            os.makedirs(clean_dl, exist_ok=True)
-        except Exception:
-            pass
-    if req.render_dir:
-        clean_rd = req.render_dir.strip().replace("\\", "/")
-        cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('default_render_dir', ?)", (clean_rd,))
-        try:
-            os.makedirs(clean_rd, exist_ok=True)
-        except Exception:
-            pass
-    conn.commit()
-    conn.close()
+        main_ch = ch_ids[0] if ch_ids else ""
+        main_gpm = gpm_ids[0] if gpm_ids else None
+
+        # Validate daily_limit: can't be smaller than 1 and must be positive integer
+        safe_daily_limit = max(1, int(req.daily_limit or 1))
+        safe_schedule = sanitize_campaign_schedule(req.post_schedule)
+
+        cursor.execute('''
+            UPDATE campaigns SET
+                name = ?,
+                source_mode = ?,
+                local_folder_path = ?,
+                target_platforms = ?,
+                youtube_profile_ids = ?,
+                facebook_profile_ids = ?,
+                channel_id = ?,
+                gpm_profile_id = ?,
+                channel_ids = ?,
+                gpm_profile_ids = ?,
+                distribution_mode = ?,
+                download_dir = ?,
+                render_dir = ?,
+                subtitle_enabled = ?,
+                subtitle_style = ?,
+                aspect_ratio = ?,
+                preset_name = ?,
+                video_duration = ?,
+                speed_factor = ?,
+                flip_horizontal = ?,
+                daily_limit = ?,
+                post_schedule = ?,
+                post_frequency = ?,
+                post_interval_days = ?,
+                post_days_of_week = ?,
+                random_delay_minutes = ?,
+                warmup_mode = ?,
+                ai_provider = ?,
+                ai_model = ?,
+                min_video_duration = ?,
+                max_video_duration = ?,
+                add_part_label = ?,
+                clips_per_video = ?,
+                bgm_folder = ?,
+                bgm_volume = ?,
+                min_post_interval_minutes = ?,
+                include_shorts = ?,
+                include_longform = ?,
+                shorts_keep_original = ?,
+                disable_subtitle_for_shorts = ?,
+                subtitle_position = ?,
+                auto_engagement_enabled = ?,
+                auto_pin_comment = ?,
+                pin_comment_delay_mins = ?,
+                auto_reply_comments = ?,
+                reply_comments_delay_mins = ?,
+                narration_enabled = ?,
+                narration_language = ?,
+                voice_gender = ?,
+                narration_style = ?,
+                disable_narration_for_shorts = ?,
+                keep_original_script_for_shorts = ?,
+                ken_burns_enabled = ?,
+                endcard_enabled = ?,
+                use_ai_images = ?,
+                image_style = ?,
+                visual_source = ?,
+                ai_image_model = ?,
+                ai_video_model = ?,
+                stock_provider = ?,
+                auto_upload = ?,
+                tts_engine = ?,
+                elevenlabs_voice_id = ?,
+                elevenlabs_model = ?,
+                split_source_type = ?,
+                split_folder = ?,
+                split_keywords = ?,
+                split_provider = ?,
+                warmup_only = ?,
+                warmup_duration_mins = ?
+            WHERE id = ?
+        ''', (
+            req.name,
+            source_mode,
+            local_folder,
+            req.target_platforms or "tiktok",
+            req.youtube_profile_ids or "",
+            req.facebook_profile_ids or "",
+            main_ch,
+            main_gpm,
+            json.dumps(ch_ids),
+            json.dumps(gpm_ids),
+            req.distribution_mode or 'round_robin',
+            req.download_dir or '',
+            req.render_dir or '',
+            1 if req.subtitle_enabled else 0,
+            req.subtitle_style or 'karaoke_yellow',
+            req.aspect_ratio or '9:16_blur',
+            req.preset_name or 'TikTok Beta Chuẩn 9:16',
+            req.video_duration or 65,
+            req.speed_factor or 1.03,
+            1 if req.flip_horizontal else 0,
+            safe_daily_limit,
+            safe_schedule,
+            req.post_frequency or 'daily',
+            req.post_interval_days or 1,
+            req.post_days_of_week or 'mon,tue,wed,thu,fri,sat,sun',
+            req.random_delay_minutes if req.random_delay_minutes is not None else 10,
+            1 if req.warmup_mode else 0,
+            req.ai_provider or 'default',
+            req.ai_model or 'default',
+            req.min_video_duration,
+            req.max_video_duration,
+            1 if req.add_part_label != 0 else 0,
+            req.clips_per_video or 3,
+            req.bgm_folder or '',
+            float(req.bgm_volume) if req.bgm_volume is not None else 0.15,
+            req.min_post_interval_minutes,
+            1 if req.include_shorts != 0 else 0,
+            1 if req.include_longform != 0 else 0,
+            1 if req.shorts_keep_original is None or req.shorts_keep_original != 0 else 0,
+            1 if req.disable_subtitle_for_shorts else 0,
+            req.subtitle_position or 'center',
+            1 if req.auto_engagement_enabled else 0,
+            1 if req.auto_pin_comment != 0 else 0,
+            req.pin_comment_delay_mins or 3,
+            1 if req.auto_reply_comments != 0 else 0,
+            req.reply_comments_delay_mins or 20,
+            1 if req.narration_enabled else 0,
+            req.narration_language or "original",
+            req.voice_gender or "male",
+            req.narration_style or "giat_gan",
+            1 if req.disable_narration_for_shorts is None or req.disable_narration_for_shorts else 0,
+            1 if req.keep_original_script_for_shorts is None or req.keep_original_script_for_shorts else 0,
+            1 if req.ken_burns_enabled is None or req.ken_burns_enabled else 0,
+            1 if req.endcard_enabled is None or req.endcard_enabled else 0,
+            1 if req.use_ai_images else 0,
+            req.image_style or 'cinematic',
+            req.visual_source or 'ai',
+            req.ai_image_model or 'flux',
+            req.ai_video_model or 'fal_ltx',
+            req.stock_provider or 'all',
+            1 if (req.auto_upload is None or req.auto_upload != 0) else 0,
+            req.tts_engine or 'edge-tts',
+            req.elevenlabs_voice_id or None,
+            req.elevenlabs_model or 'eleven_multilingual_v2',
+            req.split_source_type or 'local',
+            req.split_folder or 'data/gameplay',
+            req.split_keywords or 'minecraft parkour, satisfying asmr, subway surfers',
+            req.split_provider or 'all',
+            1 if req.warmup_only else 0,
+            req.warmup_duration_mins or 10,
+            campaign_id
+        ))
+        if req.download_dir:
+            clean_dl = req.download_dir.strip().replace("\\", "/")
+            cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('default_download_dir', ?)", (clean_dl,))
+            try:
+                os.makedirs(clean_dl, exist_ok=True)
+            except Exception:
+                pass
+        if req.render_dir:
+            clean_rd = req.render_dir.strip().replace("\\", "/")
+            cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('default_render_dir', ?)", (clean_rd,))
+            try:
+                os.makedirs(clean_rd, exist_ok=True)
+            except Exception:
+                pass
+        conn.commit()
+        # Đọc lại cấu hình chiến dịch vừa lưu để tự động bù kho nếu đang bật auto_upload
+        cursor.execute("SELECT * FROM campaigns WHERE id = ?", (campaign_id,))
+        updated_camp_row = cursor.fetchone()
+        updated_camp = dict(updated_camp_row) if updated_camp_row else None
+        conn.close()
+    finally:
+        conn.close()
     log_campaign_event(campaign_id, "INFO", "system", f"Đã cập nhật chiến dịch: '{req.name}' ({len(ch_ids)} kênh -> {len(gpm_ids)} nick GPM)")
+
+    if bg_tasks is not None and updated_camp and updated_camp.get("is_active") == 1 and updated_camp.get("auto_upload", 1) != 0 and not is_warmup_only:
+        def _auto_fill_after_update(camp_dict: dict):
+            try:
+                from backend.modules.distributor import distributor
+                cnt = distributor.distribute_campaign_backlog(camp_dict)
+                if cnt > 0:
+                    log_event("INFO", f"[CAMPAIGN UPDATE] Chiến dịch '{camp_dict.get('name')}': Đã tự động bù {cnt} video từ kho vào các khung giờ mới.")
+            except Exception:
+                pass
+        bg_tasks.add_task(_auto_fill_after_update, updated_camp)
+
     return {"status": "success", "message": "Đã lưu thay đổi chiến dịch thành công"}
 
 @app.post("/api/campaigns/{campaign_id}/warmup-now")
 def trigger_campaign_warmup_now(campaign_id: int, bg_tasks: BackgroundTasks):
     """Kích hoạt ngay một phiên lướt feed TikTok nuôi nick (Pure Warm-up) cho chiến dịch"""
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT id, name, gpm_profile_ids, gpm_profile_id, warmup_duration_mins FROM campaigns WHERE id = ?", (campaign_id,))
-    camp = cursor.fetchone()
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id, name, gpm_profile_ids, gpm_profile_id, warmup_duration_mins FROM campaigns WHERE id = ?", (campaign_id,))
+        camp = cursor.fetchone()
+        conn.close()
+    finally:
+        conn.close()
     if not camp:
         raise HTTPException(status_code=404, detail="Không tìm thấy chiến dịch")
 
@@ -3364,160 +3540,163 @@ def trigger_campaign_warmup_now(campaign_id: int, bg_tasks: BackgroundTasks):
 def get_campaign_logs(campaign_id: int):
     check_active_license("Xem Nhật Ký Chiến Dịch")
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM campaigns WHERE id = ?", (campaign_id,))
-    camp = cursor.fetchone()
-    if not camp:
-        conn.close()
-        raise HTTPException(status_code=404, detail="Không tìm thấy chiến dịch")
-    camp = dict(camp)
-    
-    # Lấy logs từ bảng campaign_logs
-    cursor.execute("SELECT * FROM campaign_logs WHERE campaign_id = ? ORDER BY id DESC LIMIT 100", (campaign_id,))
-    c_logs = [dict(r) for r in cursor.fetchall()]
-
-    # Parse channels & GPM profiles
-    ch_ids = []
     try:
-        ch_ids = json.loads(camp.get("channel_ids") or "[]")
-    except Exception:
-        if camp.get("channel_id"): ch_ids = [camp["channel_id"]]
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM campaigns WHERE id = ?", (campaign_id,))
+        camp = cursor.fetchone()
+        if not camp:
+            conn.close()
+            raise HTTPException(status_code=404, detail="Không tìm thấy chiến dịch")
+        camp = dict(camp)
     
-    gpm_ids = []
-    try:
-        gpm_ids = json.loads(camp.get("gpm_profile_ids") or "[]")
-    except Exception:
-        if camp.get("gpm_profile_id"): gpm_ids = [camp["gpm_profile_id"]]
+        # Lấy logs từ bảng campaign_logs
+        cursor.execute("SELECT * FROM campaign_logs WHERE campaign_id = ? ORDER BY id DESC LIMIT 100", (campaign_id,))
+        c_logs = [dict(r) for r in cursor.fetchall()]
 
-    # Thống kê video liên quan đến các kênh của chiến dịch này (an toàn cho hàng ngàn kênh)
-    total_videos = 0
-    downloaded_videos = 0
-    rendered_videos = 0
-    if ch_ids:
-        for i in range(0, len(ch_ids), 400):
-            chunk = ch_ids[i:i + 400]
-            ph = ",".join("?" for _ in chunk)
+        # Parse channels & GPM profiles
+        ch_ids = []
+        try:
+            ch_ids = json.loads(camp.get("channel_ids") or "[]")
+        except Exception:
+            if camp.get("channel_id"): ch_ids = [camp["channel_id"]]
+    
+        gpm_ids = []
+        try:
+            gpm_ids = json.loads(camp.get("gpm_profile_ids") or "[]")
+        except Exception:
+            if camp.get("gpm_profile_id"): gpm_ids = [camp["gpm_profile_id"]]
+
+        # Thống kê video liên quan đến các kênh của chiến dịch này (an toàn cho hàng ngàn kênh)
+        total_videos = 0
+        downloaded_videos = 0
+        rendered_videos = 0
+        if ch_ids:
+            for i in range(0, len(ch_ids), 400):
+                chunk = ch_ids[i:i + 400]
+                ph = ",".join("?" for _ in chunk)
+                cursor.execute(f'''
+                    SELECT 
+                        COUNT(*),
+                        COALESCE(SUM(CASE WHEN download_path IS NOT NULL AND download_path != '' THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN rendered_path IS NOT NULL AND rendered_path != '' THEN 1 ELSE 0 END), 0)
+                    FROM videos WHERE channel_id IN ({ph})
+                ''', tuple(chunk))
+                row = cursor.fetchone()
+                if row:
+                    total_videos += row[0] or 0
+                    downloaded_videos += row[1] or 0
+                    rendered_videos += row[2] or 0
+
+        # Thống kê upload tasks của các profile GPM trong chiến dịch này (an toàn cho hàng ngàn profile)
+        queued_tasks = 0
+        completed_tasks = 0
+        failed_tasks = 0
+        if gpm_ids:
+            for i in range(0, len(gpm_ids), 400):
+                chunk = gpm_ids[i:i + 400]
+                g_ph = ",".join("?" for _ in chunk)
+                cursor.execute(f'''
+                    SELECT 
+                        COALESCE(SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0)
+                    FROM upload_tasks WHERE gpm_profile_id IN ({g_ph})
+                ''', tuple(chunk))
+                row = cursor.fetchone()
+                if row:
+                    queued_tasks += row[0] or 0
+                    completed_tasks += row[1] or 0
+                    failed_tasks += row[2] or 0
+
+        # Danh sách tất cả kênh nguồn được gán vào chiến dịch này
+        assigned_channels = []
+        if ch_ids:
+            c_chunk = ch_ids[:400]
+            c_ph = ",".join("?" for _ in c_chunk)
             cursor.execute(f'''
-                SELECT 
-                    COUNT(*),
-                    COALESCE(SUM(CASE WHEN download_path IS NOT NULL AND download_path != '' THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN rendered_path IS NOT NULL AND rendered_path != '' THEN 1 ELSE 0 END), 0)
-                FROM videos WHERE channel_id IN ({ph})
-            ''', tuple(chunk))
-            row = cursor.fetchone()
-            if row:
-                total_videos += row[0] or 0
-                downloaded_videos += row[1] or 0
-                rendered_videos += row[2] or 0
+                SELECT channel_id, 
+                       COALESCE(NULLIF(TRIM(display_name), ''), NULLIF(TRIM(title), ''), channel_id) as channel_name,
+                       title
+                FROM channels 
+                WHERE channel_id IN ({c_ph})
+                ORDER BY channel_name ASC
+            ''', tuple(c_chunk))
+            assigned_channels = [dict(r) for r in cursor.fetchall()]
 
-    # Thống kê upload tasks của các profile GPM trong chiến dịch này (an toàn cho hàng ngàn profile)
-    queued_tasks = 0
-    completed_tasks = 0
-    failed_tasks = 0
-    if gpm_ids:
-        for i in range(0, len(gpm_ids), 400):
-            chunk = gpm_ids[i:i + 400]
-            g_ph = ",".join("?" for _ in chunk)
+        # Danh sách tất cả tài khoản GPM/TikTok được gán vào chiến dịch này
+        assigned_profiles = []
+        if gpm_ids:
+            g_chunk = gpm_ids[:400]
+            g_ph = ",".join("?" for _ in g_chunk)
             cursor.execute(f'''
-                SELECT 
-                    COALESCE(SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0)
-                FROM upload_tasks WHERE gpm_profile_id IN ({g_ph})
-            ''', tuple(chunk))
-            row = cursor.fetchone()
-            if row:
-                queued_tasks += row[0] or 0
-                completed_tasks += row[1] or 0
-                failed_tasks += row[2] or 0
+                SELECT id, gpm_id, name, tiktok_username
+                FROM gpm_profiles
+                WHERE id IN ({g_ph})
+                ORDER BY name ASC
+            ''', tuple(g_chunk))
+            assigned_profiles = [dict(r) for r in cursor.fetchall()]
 
-    # Danh sách tất cả kênh nguồn được gán vào chiến dịch này
-    assigned_channels = []
-    if ch_ids:
-        c_chunk = ch_ids[:400]
-        c_ph = ",".join("?" for _ in c_chunk)
-        cursor.execute(f'''
-            SELECT channel_id, 
-                   COALESCE(NULLIF(TRIM(display_name), ''), NULLIF(TRIM(title), ''), channel_id) as channel_name,
-                   title
-            FROM channels 
-            WHERE channel_id IN ({c_ph})
-            ORDER BY channel_name ASC
-        ''', tuple(c_chunk))
-        assigned_channels = [dict(r) for r in cursor.fetchall()]
+        # Chi tiết danh sách video & tài khoản TikTok nhận bài của chiến dịch này
+        campaign_videos = []
+        if ch_ids:
+            sample_ch_ids = ch_ids[:400]
+            placeholders = ",".join("?" for _ in sample_ch_ids)
+            cursor.execute(f'''
+                SELECT v.id, v.title, v.duration, v.status, v.download_path, v.rendered_path, v.created_at,
+                       v.channel_id, 
+                       COALESCE(NULLIF(TRIM(c.display_name), ''), NULLIF(TRIM(c.title), ''), v.channel_id) as channel_name,
+                       ut.id as upload_task_id, ut.status as upload_status, ut.scheduled_time, ut.uploaded_at,
+                       gp.id as gpm_id, gp.name as gpm_name, gp.tiktok_username
+                FROM videos v
+                LEFT JOIN channels c ON v.channel_id = c.channel_id
+                LEFT JOIN upload_tasks ut ON ut.video_id = v.id
+                LEFT JOIN gpm_profiles gp ON ut.gpm_profile_id = gp.id
+                WHERE v.channel_id IN ({placeholders})
+                ORDER BY v.id DESC LIMIT 100
+            ''', tuple(sample_ch_ids))
+            campaign_videos = [dict(r) for r in cursor.fetchall()]
+            for cv in campaign_videos:
+                ca = cv.get("created_at") or ""
+                if ca.startswith("2026-11-30 01:"):
+                    try:
+                        from datetime import datetime, timedelta
+                        dt = datetime.strptime(ca[:19], "%Y-%m-%d %H:%M:%S") + timedelta(hours=7)
+                        cv["created_at"] = dt.strftime("%Y-%m-%d %H:%M:%S")
+                    except Exception:
+                        pass
 
-    # Danh sách tất cả tài khoản GPM/TikTok được gán vào chiến dịch này
-    assigned_profiles = []
-    if gpm_ids:
-        g_chunk = gpm_ids[:400]
-        g_ph = ",".join("?" for _ in g_chunk)
-        cursor.execute(f'''
-            SELECT id, gpm_id, name, tiktok_username
-            FROM gpm_profiles
-            WHERE id IN ({g_ph})
-            ORDER BY name ASC
-        ''', tuple(g_chunk))
-        assigned_profiles = [dict(r) for r in cursor.fetchall()]
+        # Nếu campaign_logs chưa có nhiều, bổ sung logs từ system_logs có liên quan (quét trong 500 log gần nhất, siêu nhanh)
+        if len(c_logs) < 10:
+            cursor.execute('''
+                SELECT id, level, message, details, created_at 
+                FROM (SELECT id, level, message, details, created_at FROM system_logs ORDER BY id DESC LIMIT 500)
+                WHERE message LIKE ? OR message LIKE '%SCHEDULER%' OR message LIKE '%PIPELINE%' 
+                ORDER BY id DESC LIMIT 30
+            ''', (f"%{camp['name']}%",))
+            for r in cursor.fetchall():
+                c_logs.append({
+                    "id": r["id"],
+                    "campaign_id": campaign_id,
+                    "level": r["level"],
+                    "action": "system",
+                    "message": r["message"],
+                    "details": r["details"],
+                    "created_at": r["created_at"]
+                })
 
-    # Chi tiết danh sách video & tài khoản TikTok nhận bài của chiến dịch này
-    campaign_videos = []
-    if ch_ids:
-        sample_ch_ids = ch_ids[:400]
-        placeholders = ",".join("?" for _ in sample_ch_ids)
-        cursor.execute(f'''
-            SELECT v.id, v.title, v.duration, v.status, v.download_path, v.rendered_path, v.created_at,
-                   v.channel_id, 
-                   COALESCE(NULLIF(TRIM(c.display_name), ''), NULLIF(TRIM(c.title), ''), v.channel_id) as channel_name,
-                   ut.id as upload_task_id, ut.status as upload_status, ut.scheduled_time, ut.uploaded_at,
-                   gp.id as gpm_id, gp.name as gpm_name, gp.tiktok_username
-            FROM videos v
-            LEFT JOIN channels c ON v.channel_id = c.channel_id
-            LEFT JOIN upload_tasks ut ON ut.video_id = v.id
-            LEFT JOIN gpm_profiles gp ON ut.gpm_profile_id = gp.id
-            WHERE v.channel_id IN ({placeholders})
-            ORDER BY v.id DESC LIMIT 100
-        ''', tuple(sample_ch_ids))
-        campaign_videos = [dict(r) for r in cursor.fetchall()]
-        for cv in campaign_videos:
-            ca = cv.get("created_at") or ""
+        for cl in c_logs:
+            ca = cl.get("created_at") or ""
             if ca.startswith("2026-11-30 01:"):
                 try:
                     from datetime import datetime, timedelta
                     dt = datetime.strptime(ca[:19], "%Y-%m-%d %H:%M:%S") + timedelta(hours=7)
-                    cv["created_at"] = dt.strftime("%Y-%m-%d %H:%M:%S")
+                    cl["created_at"] = dt.strftime("%Y-%m-%d %H:%M:%S")
                 except Exception:
                     pass
 
-    # Nếu campaign_logs chưa có nhiều, bổ sung logs từ system_logs có liên quan (quét trong 500 log gần nhất, siêu nhanh)
-    if len(c_logs) < 10:
-        cursor.execute('''
-            SELECT id, level, message, details, created_at 
-            FROM (SELECT id, level, message, details, created_at FROM system_logs ORDER BY id DESC LIMIT 500)
-            WHERE message LIKE ? OR message LIKE '%SCHEDULER%' OR message LIKE '%PIPELINE%' 
-            ORDER BY id DESC LIMIT 30
-        ''', (f"%{camp['name']}%",))
-        for r in cursor.fetchall():
-            c_logs.append({
-                "id": r["id"],
-                "campaign_id": campaign_id,
-                "level": r["level"],
-                "action": "system",
-                "message": r["message"],
-                "details": r["details"],
-                "created_at": r["created_at"]
-            })
-
-    for cl in c_logs:
-        ca = cl.get("created_at") or ""
-        if ca.startswith("2026-11-30 01:"):
-            try:
-                from datetime import datetime, timedelta
-                dt = datetime.strptime(ca[:19], "%Y-%m-%d %H:%M:%S") + timedelta(hours=7)
-                cl["created_at"] = dt.strftime("%Y-%m-%d %H:%M:%S")
-            except Exception:
-                pass
-
-    conn.close()
+        conn.close()
+    finally:
+        conn.close()
     return {
         "status": "success",
         "campaign": {
@@ -3548,27 +3727,33 @@ def get_campaign_logs(campaign_id: int):
 @app.get("/api/engagement/tasks")
 def list_engagement_tasks(limit: int = 50):
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute('''
-        SELECT et.*, gp.name as profile_name, gp.tiktok_username,
-               ut.title, ut.variant_tag, c.name as campaign_name
-        FROM engagement_tasks et
-        LEFT JOIN gpm_profiles gp ON et.gpm_profile_id = gp.id
-        LEFT JOIN upload_tasks ut ON et.upload_task_id = ut.id
-        LEFT JOIN campaigns c ON et.campaign_id = c.id
-        ORDER BY et.id DESC LIMIT ?
-    ''', (limit,))
-    rows = [dict(r) for r in cursor.fetchall()]
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute('''
+            SELECT et.*, gp.name as profile_name, gp.tiktok_username,
+                   ut.title, ut.variant_tag, c.name as campaign_name
+            FROM engagement_tasks et
+            LEFT JOIN gpm_profiles gp ON et.gpm_profile_id = gp.id
+            LEFT JOIN upload_tasks ut ON et.upload_task_id = ut.id
+            LEFT JOIN campaigns c ON et.campaign_id = c.id
+            ORDER BY et.id DESC LIMIT ?
+        ''', (limit,))
+        rows = [dict(r) for r in cursor.fetchall()]
+        conn.close()
+    finally:
+        conn.close()
     return rows
 
 @app.post("/api/engagement/tasks/{task_id}/run")
 def run_engagement_task(task_id: int):
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT id, task_type FROM engagement_tasks WHERE id = ?", (task_id,))
-    row = cursor.fetchone()
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id, task_type FROM engagement_tasks WHERE id = ?", (task_id,))
+        row = cursor.fetchone()
+        conn.close()
+    finally:
+        conn.close()
     if not row:
         raise HTTPException(status_code=404, detail="Không tìm thấy nhiệm vụ tương tác")
 
@@ -3584,10 +3769,13 @@ def run_engagement_task(task_id: int):
 def test_run_campaign(campaign_id: int, bg_tasks: BackgroundTasks):
     check_active_license("Chạy Thử Chiến Dịch")
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM campaigns WHERE id = ?", (campaign_id,))
-    camp = cursor.fetchone()
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM campaigns WHERE id = ?", (campaign_id,))
+        camp = cursor.fetchone()
+        conn.close()
+    finally:
+        conn.close()
     if not camp:
         raise HTTPException(status_code=404, detail="Không tìm thấy chiến dịch")
     camp = dict(camp)
@@ -3616,17 +3804,20 @@ def test_run_campaign(campaign_id: int, bg_tasks: BackgroundTasks):
             if total_found == 0:
                 # Kiểm tra nếu đã có video tải về trước đó nhưng chưa render
                 conn = get_connection()
-                cursor = conn.cursor()
-                placeholders = ",".join("?" for _ in ch_ids)
-                cursor.execute(f"""
-                    SELECT v.*, c.display_name, c.title as ch_title
-                    FROM videos v
-                    LEFT JOIN channels c ON v.channel_id = c.channel_id
-                    WHERE v.channel_id IN ({placeholders}) AND (v.rendered_path IS NULL OR v.rendered_path = '')
-                    ORDER BY v.id DESC LIMIT 1
-                """, tuple(ch_ids))
-                pending_v = cursor.fetchone()
-                conn.close()
+                try:
+                    cursor = conn.cursor()
+                    placeholders = ",".join("?" for _ in ch_ids)
+                    cursor.execute(f"""
+                        SELECT v.*, c.display_name, c.title as ch_title
+                        FROM videos v
+                        LEFT JOIN channels c ON v.channel_id = c.channel_id
+                        WHERE v.channel_id IN ({placeholders}) AND (v.rendered_path IS NULL OR v.rendered_path = '')
+                        ORDER BY v.id DESC LIMIT 1
+                    """, tuple(ch_ids))
+                    pending_v = cursor.fetchone()
+                    conn.close()
+                finally:
+                    conn.close()
 
                 if pending_v:
                     pending_v = dict(pending_v)
@@ -3664,10 +3855,13 @@ def test_run_campaign(campaign_id: int, bg_tasks: BackgroundTasks):
 @app.post("/api/campaigns/{campaign_id}/distribute-backlog")
 def distribute_campaign_backlog_endpoint(campaign_id: int):
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM campaigns WHERE id = ?", (campaign_id,))
-    camp = cursor.fetchone()
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM campaigns WHERE id = ?", (campaign_id,))
+        camp = cursor.fetchone()
+        conn.close()
+    finally:
+        conn.close()
     if not camp:
         raise HTTPException(status_code=404, detail="Không tìm thấy chiến dịch")
     camp = dict(camp)
@@ -3693,52 +3887,58 @@ def stop_campaign(campaign_id: int):
 @app.post("/api/campaigns/{campaign_id}/toggle")
 def toggle_campaign(campaign_id: int):
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT is_active, name FROM campaigns WHERE id = ?", (campaign_id,))
-    row = cursor.fetchone()
-    if not row:
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT is_active, name FROM campaigns WHERE id = ?", (campaign_id,))
+        row = cursor.fetchone()
+        if not row:
+            conn.close()
+            raise HTTPException(status_code=404, detail="Không tìm thấy chiến dịch")
+        new_state = 0 if row["is_active"] == 1 else 1
+        if new_state == 1:
+            check_active_license("Kích Hoạt Chiến Dịch")
+        cursor.execute("UPDATE campaigns SET is_active = ? WHERE id = ?", (new_state, campaign_id))
+        conn.commit()
         conn.close()
-        raise HTTPException(status_code=404, detail="Không tìm thấy chiến dịch")
-    new_state = 0 if row["is_active"] == 1 else 1
-    if new_state == 1:
-        check_active_license("Kích Hoạt Chiến Dịch")
-    cursor.execute("UPDATE campaigns SET is_active = ? WHERE id = ?", (new_state, campaign_id))
-    conn.commit()
-    conn.close()
+    finally:
+        conn.close()
     log_campaign_event(campaign_id, "INFO", "system", f"Chuyển trạng thái chiến dịch '{row['name']}' sang: {'Bật' if new_state else 'Tắt'}")
     return {"status": "success", "is_active": new_state}
 
 @app.delete("/api/campaigns/{campaign_id}")
 def delete_campaign(campaign_id: int):
     conn = get_connection()
-    cursor = conn.cursor()
-    # 1. Lấy thông tin kênh của chiến dịch để dọn sạch các upload_tasks đang chờ (queued)
-    cursor.execute("SELECT channel_id, channel_ids FROM campaigns WHERE id = ?", (campaign_id,))
-    row = cursor.fetchone()
-    if row:
-        ch_ids = []
-        if row["channel_id"]:
-            ch_ids.append(row["channel_id"])
-        if row["channel_ids"]:
-            try:
-                ch_ids.extend(json.loads(row["channel_ids"]))
-            except Exception:
-                pass
-        if ch_ids:
-            ph = ",".join("?" for _ in ch_ids)
-            # Hủy các task upload đang queued thuộc các kênh của chiến dịch bị xóa này
-            cursor.execute(f"""
-                UPDATE upload_tasks 
-                SET status = 'cancelled', error_message = 'Hủy bỏ: Chiến dịch liên kết đã bị xóa'
-                WHERE status = 'queued' AND video_id IN (
-                    SELECT id FROM videos WHERE channel_id IN ({ph})
-                )
-            """, tuple(ch_ids))
+    try:
+        cursor = conn.cursor()
+        # 1. Lấy thông tin kênh của chiến dịch để dọn sạch các upload_tasks đang chờ (queued)
+        cursor.execute("SELECT channel_id, channel_ids FROM campaigns WHERE id = ?", (campaign_id,))
+        row = cursor.fetchone()
+        if row:
+            ch_ids = []
+            if row["channel_id"]:
+                ch_ids.append(row["channel_id"])
+            if row["channel_ids"]:
+                try:
+                    ch_ids.extend(json.loads(row["channel_ids"]))
+                except Exception:
+                    pass
+            if ch_ids:
+                ph = ",".join("?" for _ in ch_ids)
+                # Hủy các task upload đang queued thuộc các kênh của chiến dịch bị xóa này
+                cursor.execute(f"""
+                    UPDATE upload_tasks 
+                    SET status = 'cancelled', error_message = 'Hủy bỏ: Chiến dịch liên kết đã bị xóa'
+                    WHERE status = 'queued' AND video_id IN (
+                        SELECT id FROM videos WHERE channel_id IN ({ph})
+                    )
+                """, tuple(ch_ids))
 
-    cursor.execute("DELETE FROM campaigns WHERE id = ?", (campaign_id,))
-    cursor.execute("DELETE FROM campaign_logs WHERE campaign_id = ?", (campaign_id,))
-    conn.commit()
-    conn.close()
+        cursor.execute("DELETE FROM campaigns WHERE id = ?", (campaign_id,))
+        cursor.execute("DELETE FROM campaign_logs WHERE campaign_id = ?", (campaign_id,))
+        conn.commit()
+        conn.close()
+    finally:
+        conn.close()
     log_event("INFO", f"Đã xóa chiến dịch ID {campaign_id} và hủy các task đang chờ liên quan.")
     return {"status": "success"}
 
@@ -3786,6 +3986,8 @@ def download_video(req: DownloadVideoRequest, bg_tasks: BackgroundTasks):
     else:
         # YouTube hoặc fallback
         result = yt_downloader.download_video(clean_url, target_dir=target_dir, is_studio=req.is_studio)
+        if isinstance(result, dict) and result.get("success") is False:
+            raise HTTPException(status_code=400, detail=result.get("message") or "Không thể tải video từ URL này")
         if not result:
             # Fallback sang multi_downloader nếu yt_downloader gặp URL không parse được
             dl_res = multi_downloader.download(clean_url, output_dir=Path(target_dir))
@@ -3797,6 +3999,23 @@ def download_video(req: DownloadVideoRequest, bg_tasks: BackgroundTasks):
 
 _last_local_video_sync_time = 0
 _video_sync_lock = threading.Lock()
+_video_sync_bg_lock = threading.Lock()
+_VID_TOKEN_RE = re.compile(r'\[([A-Za-z0-9_-]{11})\]|(?:^|[_\-\s])([A-Za-z0-9_-]{11})(?=[_\-\s.]|$)')
+_LOCAL_ID_RE = re.compile(r'local_[a-f0-9]{8}')
+
+
+def _ids_in_filename(filename: str):
+    """Pull YouTube / local ids out of a filename without scanning every id against every file."""
+    if not filename:
+        return []
+    ids = []
+    for a, b in _VID_TOKEN_RE.findall(filename):
+        tok = a or b
+        if tok:
+            ids.append(tok)
+    ids.extend(_LOCAL_ID_RE.findall(filename))
+    return ids
+
 
 def sync_local_videos_with_db(force: bool = False):
     """
@@ -3809,7 +4028,7 @@ def sync_local_videos_with_db(force: bool = False):
     """
     global _last_local_video_sync_time
     if not force:
-        if (time.time() - _last_local_video_sync_time) < 8.0:
+        if (time.time() - _last_local_video_sync_time) < 30.0:
             return
         if not _video_sync_lock.acquire(blocking=False):
             return
@@ -3817,7 +4036,7 @@ def sync_local_videos_with_db(force: bool = False):
         _video_sync_lock.acquire()
 
     try:
-        if not force and (time.time() - _last_local_video_sync_time) < 8.0:
+        if not force and (time.time() - _last_local_video_sync_time) < 30.0:
             return
         _last_local_video_sync_time = time.time()
 
@@ -3846,6 +4065,9 @@ def sync_local_videos_with_db(force: bool = False):
 
             cursor.execute("SELECT DISTINCT video_id FROM upload_tasks WHERE video_id IS NOT NULL")
             video_ids_with_tasks = {r[0] for r in cursor.fetchall()}
+
+            cursor.execute("SELECT yt_video_id FROM download_history")
+            known_history_ids = {r[0] for r in cursor.fetchall() if r[0]}
 
             custom_dl_dirs = []
             custom_ren_dirs = []
@@ -3880,6 +4102,11 @@ def sync_local_videos_with_db(force: bool = False):
                 except Exception:
                     pass
 
+        rendered_ids = set()
+        for fn in rendered_filenames:
+            for tok in _ids_in_filename(fn):
+                rendered_ids.add(tok)
+
         history_inserts = []
         clear_both_ids = []
         delete_ids = []
@@ -3891,18 +4118,15 @@ def sync_local_videos_with_db(force: bool = False):
             has_ren = bool(r.get("rendered_path") and os.path.exists(r["rendered_path"]))
             vid_id = r.get("yt_video_id") or ""
 
-            # Luôn đảm bảo yt_video_id được ghi nhận vào download_history vĩnh viễn (chống tải trùng khi xóa file)
-            if vid_id:
+            if vid_id and vid_id not in known_history_ids:
                 history_inserts.append((vid_id, r.get("channel_id") or "", r.get("title") or ""))
+                known_history_ids.add(vid_id)
 
-            # Kiểm tra thêm part renders qua bộ đệm tên file (O(1) thay vì O(N) disk I/O)
-            any_parts = False
-            if vid_id:
-                any_parts = any(vid_id in fn for fn in rendered_filenames)
-                if not any_parts and r.get("rendered_path"):
-                    p_dir = Path(r["rendered_path"]).parent
-                    if p_dir.exists() and any(p_dir.glob(f"*{vid_id}*.mp4")):
-                        any_parts = True
+            any_parts = bool(vid_id) and vid_id in rendered_ids
+            if not any_parts and vid_id and r.get("rendered_path"):
+                p_dir = Path(r["rendered_path"]).parent
+                if p_dir.exists() and any(p_dir.glob(f"*{vid_id}*.mp4")):
+                    any_parts = True
 
             if not has_raw and not has_ren and not any_parts:
                 has_tasks = r["id"] in video_ids_with_tasks
@@ -4045,9 +4269,9 @@ def sync_local_videos_with_db(force: bool = False):
                 for f in d.rglob("*.mp4"):
                     fname = f.name
                     v_id = None
-                    for known_id in known_vid_ids:
-                        if known_id and len(known_id) >= 6 and known_id in fname:
-                            v_id = known_id
+                    for tok in _ids_in_filename(fname):
+                        if tok in known_vid_ids:
+                            v_id = tok
                             break
                     if not v_id:
                         vid_m = re.search(r'\[([a-zA-Z0-9_-]{11})\]|_([a-zA-Z0-9_-]{11})(?:_Part|_Var|\.mp4)', fname)
@@ -4102,6 +4326,23 @@ def sync_local_videos_with_db(force: bool = False):
         _last_local_video_sync_time = time.time()
         _video_sync_lock.release()
 
+
+def schedule_video_disk_sync(force: bool = False) -> None:
+    """Disk scan stays off the API thread so Làm mới and other clicks keep responding."""
+    if not _video_sync_bg_lock.acquire(blocking=False):
+        return
+
+    def _run():
+        try:
+            sync_local_videos_with_db(force=force)
+        except Exception as e:
+            logger.warning(f"Lỗi đồng bộ file video cục bộ (nền): {e}")
+        finally:
+            _video_sync_bg_lock.release()
+
+    threading.Thread(target=_run, name="VideoDiskSync", daemon=True).start()
+
+
 @app.post("/api/video/sync")
 def sync_videos():
     """Đồng bộ ngay lập tức thư mục đĩa và cơ sở dữ liệu"""
@@ -4115,20 +4356,23 @@ def sync_videos():
 def list_videos(sync: bool = True):
     if sync:
         try:
-            sync_local_videos_with_db()
+            schedule_video_disk_sync()
         except Exception as e:
             logger.warning(f"Lỗi đồng bộ file video cục bộ: {e}")
 
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute('''
-        SELECT v.*, COALESCE(NULLIF(c.display_name, ''), NULLIF(c.title, ''), 'Dán trực tiếp') as channel_name, c.render_dir as ch_render_dir
-        FROM videos v
-        LEFT JOIN channels c ON v.channel_id = c.channel_id
-        ORDER BY v.id DESC
-    ''')
-    rows = [dict(r) for r in cursor.fetchall()]
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute('''
+            SELECT v.*, COALESCE(NULLIF(c.display_name, ''), NULLIF(c.title, ''), 'Dán trực tiếp') as channel_name, c.render_dir as ch_render_dir
+            FROM videos v
+            LEFT JOIN channels c ON v.channel_id = c.channel_id
+            ORDER BY v.id DESC
+        ''')
+        rows = [dict(r) for r in cursor.fetchall()]
+        conn.close()
+    finally:
+        conn.close()
 
     from backend.config import RENDERED_DIR
 
@@ -4141,6 +4385,7 @@ def list_videos(sync: bool = True):
             all_check_dirs.add(Path(r["ch_render_dir"]))
 
     indexed_mp4_files = []
+    files_by_id = {}
     for d in all_check_dirs:
         if os.path.exists(d):
             try:
@@ -4153,6 +4398,8 @@ def list_videos(sync: bool = True):
                             except Exception:
                                 mt = 0
                             indexed_mp4_files.append((fn, fp, mt))
+                            for tok in _ids_in_filename(fn):
+                                files_by_id.setdefault(tok, []).append((fn, fp, mt))
             except Exception:
                 pass
 
@@ -4160,10 +4407,9 @@ def list_videos(sync: bool = True):
 
     for r in rows:
         vid_id = r.get("yt_video_id") or ""
-        # Lấy toàn bộ các file Part đã render từ video này từ bộ nhớ đệm O(1)
         rendered_parts = []
         if vid_id:
-            matched_files = [item for item in indexed_mp4_files if vid_id in item[0]]
+            matched_files = files_by_id.get(vid_id, [])
             part_map = {}
             for fn, fp, mt in matched_files:
                 part_m = re.search(r'Part(\d+)', fn, re.IGNORECASE)
@@ -4198,10 +4444,13 @@ def list_videos(sync: bool = True):
     if pending_db_updates:
         try:
             up_conn = get_connection()
-            up_cur = up_conn.cursor()
-            up_cur.executemany("UPDATE videos SET rendered_path = ?, status = 'rendered' WHERE id = ?", pending_db_updates)
-            up_conn.commit()
-            up_conn.close()
+            try:
+                up_cur = up_conn.cursor()
+                up_cur.executemany("UPDATE videos SET rendered_path = ?, status = 'rendered' WHERE id = ?", pending_db_updates)
+                up_conn.commit()
+                up_conn.close()
+            finally:
+                up_conn.close()
         except Exception:
             pass
 
@@ -4213,15 +4462,18 @@ def list_videos(sync: bool = True):
 def stream_video(video_id: int, type: str = "auto", part: int = 1):
     """Phát video trực tiếp: hỗ trợ chọn xem Video Gốc hoặc các Part đã Render 9:16"""
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("""
-        SELECT v.download_path, v.rendered_path, v.yt_video_id, c.render_dir as ch_render_dir
-        FROM videos v
-        LEFT JOIN channels c ON v.channel_id = c.channel_id
-        WHERE v.id = ?
-    """, (video_id,))
-    row = cursor.fetchone()
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT v.download_path, v.rendered_path, v.yt_video_id, c.render_dir as ch_render_dir
+            FROM videos v
+            LEFT JOIN channels c ON v.channel_id = c.channel_id
+            WHERE v.id = ?
+        """, (video_id,))
+        row = cursor.fetchone()
+        conn.close()
+    finally:
+        conn.close()
 
     if not row:
         raise HTTPException(status_code=404, detail="Không tìm thấy bản ghi video")
@@ -4270,77 +4522,83 @@ class UpdateVideoRequest(BaseModel):
 def update_video(video_id: str, req: UpdateVideoRequest):
     """Cập nhật thông tin video (tiêu đề)"""
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM videos WHERE id = ? OR yt_video_id = ?", (video_id, video_id))
-    v = cursor.fetchone()
-    if not v:
-        conn.close()
-        raise HTTPException(status_code=404, detail="Không tìm thấy bản ghi video")
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM videos WHERE id = ? OR yt_video_id = ?", (video_id, video_id))
+        v = cursor.fetchone()
+        if not v:
+            conn.close()
+            raise HTTPException(status_code=404, detail="Không tìm thấy bản ghi video")
     
-    updates = []
-    params = []
-    if req.title is not None and req.title.strip():
-        updates.append("title = ?")
-        params.append(req.title.strip())
+        updates = []
+        params = []
+        if req.title is not None and req.title.strip():
+            updates.append("title = ?")
+            params.append(req.title.strip())
 
-    if updates:
-        params.append(v["id"])
-        cursor.execute(f"UPDATE videos SET {', '.join(updates)} WHERE id = ?", tuple(params))
-        conn.commit()
-    conn.close()
+        if updates:
+            params.append(v["id"])
+            cursor.execute(f"UPDATE videos SET {', '.join(updates)} WHERE id = ?", tuple(params))
+            conn.commit()
+        conn.close()
+    finally:
+        conn.close()
     return {"status": "success", "message": "Đã cập nhật thông tin video thành công"}
 
 @app.delete("/api/video/{video_id}")
 def delete_video(video_id: str):
     """Xóa video khỏi hệ thống, dọn dẹp toàn bộ file tải về và render trên ổ đĩa"""
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM videos WHERE id = ? OR yt_video_id = ?", (video_id, video_id))
-    v = cursor.fetchone()
-    if not v:
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM videos WHERE id = ? OR yt_video_id = ?", (video_id, video_id))
+        v = cursor.fetchone()
+        if not v:
+            conn.close()
+            raise HTTPException(status_code=404, detail="Không tìm thấy bản ghi video")
+
+        v = dict(v)
+        v_db_id = v["id"]
+        yt_vid_id = v.get("yt_video_id") or ""
+        v_title = v.get("title") or f"#{v_db_id}"
+
+        # 1. Xóa file gốc (download_path)
+        if v.get("download_path") and os.path.exists(v["download_path"]):
+            try:
+                os.remove(v["download_path"])
+            except Exception as e:
+                logger.warning(f"Lỗi xóa file gốc download_path: {e}")
+
+        # 2. Xóa file render chính (rendered_path)
+        if v.get("rendered_path") and os.path.exists(v["rendered_path"]):
+            try:
+                os.remove(v["rendered_path"])
+            except Exception as e:
+                logger.warning(f"Lỗi xóa file rendered_path: {e}")
+
+        # 3. Quét và dọn sạch các file clip Part đã render liên quan
+        if yt_vid_id:
+            from backend.config import RENDERED_DIR, DOWNLOADS_DIR
+            for search_dir in [RENDERED_DIR, DOWNLOADS_DIR, Path("data/test_renders")]:
+                if search_dir.exists():
+                    try:
+                        for part_f in search_dir.rglob(f"*{yt_vid_id}*"):
+                            if part_f.is_file():
+                                try:
+                                    part_f.unlink()
+                                except Exception:
+                                    pass
+                    except Exception:
+                        pass
+
+        # 4. Xóa các lịch đăng bài trong upload_tasks
+        cursor.execute("DELETE FROM upload_tasks WHERE video_id = ?", (v_db_id,))
+        # 5. Xóa bản ghi trong bảng videos
+        cursor.execute("DELETE FROM videos WHERE id = ?", (v_db_id,))
+        conn.commit()
         conn.close()
-        raise HTTPException(status_code=404, detail="Không tìm thấy bản ghi video")
-
-    v = dict(v)
-    v_db_id = v["id"]
-    yt_vid_id = v.get("yt_video_id") or ""
-    v_title = v.get("title") or f"#{v_db_id}"
-
-    # 1. Xóa file gốc (download_path)
-    if v.get("download_path") and os.path.exists(v["download_path"]):
-        try:
-            os.remove(v["download_path"])
-        except Exception as e:
-            logger.warning(f"Lỗi xóa file gốc download_path: {e}")
-
-    # 2. Xóa file render chính (rendered_path)
-    if v.get("rendered_path") and os.path.exists(v["rendered_path"]):
-        try:
-            os.remove(v["rendered_path"])
-        except Exception as e:
-            logger.warning(f"Lỗi xóa file rendered_path: {e}")
-
-    # 3. Quét và dọn sạch các file clip Part đã render liên quan
-    if yt_vid_id:
-        from backend.config import RENDERED_DIR, DOWNLOADS_DIR
-        for search_dir in [RENDERED_DIR, DOWNLOADS_DIR, Path("data/test_renders")]:
-            if search_dir.exists():
-                try:
-                    for part_f in search_dir.rglob(f"*{yt_vid_id}*"):
-                        if part_f.is_file():
-                            try:
-                                part_f.unlink()
-                            except Exception:
-                                pass
-                except Exception:
-                    pass
-
-    # 4. Xóa các lịch đăng bài trong upload_tasks
-    cursor.execute("DELETE FROM upload_tasks WHERE video_id = ?", (v_db_id,))
-    # 5. Xóa bản ghi trong bảng videos
-    cursor.execute("DELETE FROM videos WHERE id = ?", (v_db_id,))
-    conn.commit()
-    conn.close()
+    finally:
+        conn.close()
 
     log_event("INFO", f"Đã xóa video #{v_db_id} '{v_title}' và dọn dẹp toàn bộ file đĩa liên quan.")
     return {"status": "success", "message": f"Đã xóa vĩnh viễn video '{v_title}' thành công"}
@@ -4358,27 +4616,30 @@ def render_video_ai(req: RenderVideoRequest):
         raise HTTPException(status_code=400, detail="Âm lượng nhạc nền BGM phải từ 0.0 đến 1.0!")
 
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("""
-        SELECT v.download_path, v.title, v.duration, v.channel_id, c.display_name, c.title as ch_title, c.render_dir as ch_render_dir
-        FROM videos v
-        LEFT JOIN channels c ON v.channel_id = c.channel_id
-        WHERE v.yt_video_id = ?
-    """, (req.video_id,))
-    row = cursor.fetchone()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT v.download_path, v.title, v.duration, v.channel_id, c.display_name, c.title as ch_title, c.render_dir as ch_render_dir
+            FROM videos v
+            LEFT JOIN channels c ON v.channel_id = c.channel_id
+            WHERE v.yt_video_id = ?
+        """, (req.video_id,))
+        row = cursor.fetchone()
 
-    # Kế thừa thư mục render từ Campaign nếu kênh không cài riêng (Channel > Campaign > Global)
-    effective_render_dir = (row["ch_render_dir"] or "").strip() if row else ""
-    if not effective_render_dir and row and row["channel_id"]:
-        try:
-            cursor.execute("SELECT render_dir FROM campaigns WHERE is_active = 1 AND (channel_ids LIKE ? OR channel_id = ?)",
-                           (f'%"{row["channel_id"]}"%', row["channel_id"]))
-            camp_row = cursor.fetchone()
-            if camp_row and camp_row["render_dir"]:
-                effective_render_dir = camp_row["render_dir"].strip()
-        except Exception:
-            pass
-    conn.close()
+        # Kế thừa thư mục render từ Campaign nếu kênh không cài riêng (Channel > Campaign > Global)
+        effective_render_dir = (row["ch_render_dir"] or "").strip() if row else ""
+        if not effective_render_dir and row and row["channel_id"]:
+            try:
+                cursor.execute("SELECT render_dir FROM campaigns WHERE is_active = 1 AND (channel_ids LIKE ? OR channel_id = ?)",
+                               (f'%"{row["channel_id"]}"%', row["channel_id"]))
+                camp_row = cursor.fetchone()
+                if camp_row and camp_row["render_dir"]:
+                    effective_render_dir = camp_row["render_dir"].strip()
+            except Exception:
+                pass
+        conn.close()
+    finally:
+        conn.close()
 
     if not row or not row["download_path"] or not os.path.exists(row["download_path"]):
         raise HTTPException(status_code=404, detail="Không tìm thấy file video gốc đã tải")
@@ -4479,27 +4740,30 @@ def render_smart_ai_video(req: SmartRenderVideoRequest):
         raise HTTPException(status_code=400, detail="Âm lượng nhạc nền BGM phải từ 0.0 đến 1.0!")
 
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("""
-        SELECT v.download_path, v.title, v.duration, v.channel_id, c.display_name, c.title as ch_title, c.render_dir as ch_render_dir
-        FROM videos v
-        LEFT JOIN channels c ON v.channel_id = c.channel_id
-        WHERE v.yt_video_id = ?
-    """, (req.video_id,))
-    row = cursor.fetchone()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT v.download_path, v.title, v.duration, v.channel_id, c.display_name, c.title as ch_title, c.render_dir as ch_render_dir
+            FROM videos v
+            LEFT JOIN channels c ON v.channel_id = c.channel_id
+            WHERE v.yt_video_id = ?
+        """, (req.video_id,))
+        row = cursor.fetchone()
 
-    # Kế thừa thư mục render từ Campaign nếu kênh không cài riêng (Channel > Campaign > Global)
-    effective_render_dir = (row["ch_render_dir"] or "").strip() if row else ""
-    if not effective_render_dir and row and row["channel_id"]:
-        try:
-            cursor.execute("SELECT render_dir FROM campaigns WHERE is_active = 1 AND (channel_ids LIKE ? OR channel_id = ?)",
-                           (f'%"{row["channel_id"]}"%', row["channel_id"]))
-            camp_row = cursor.fetchone()
-            if camp_row and camp_row["render_dir"]:
-                effective_render_dir = camp_row["render_dir"].strip()
-        except Exception:
-            pass
-    conn.close()
+        # Kế thừa thư mục render từ Campaign nếu kênh không cài riêng (Channel > Campaign > Global)
+        effective_render_dir = (row["ch_render_dir"] or "").strip() if row else ""
+        if not effective_render_dir and row and row["channel_id"]:
+            try:
+                cursor.execute("SELECT render_dir FROM campaigns WHERE is_active = 1 AND (channel_ids LIKE ? OR channel_id = ?)",
+                               (f'%"{row["channel_id"]}"%', row["channel_id"]))
+                camp_row = cursor.fetchone()
+                if camp_row and camp_row["render_dir"]:
+                    effective_render_dir = camp_row["render_dir"].strip()
+            except Exception:
+                pass
+        conn.close()
+    finally:
+        conn.close()
 
     if not row or not row["download_path"] or not os.path.exists(row["download_path"]):
         raise HTTPException(status_code=404, detail="Không tìm thấy file video gốc đã tải")
@@ -4681,53 +4945,63 @@ def update_profile_username(gpm_id: str, req: UpdateProfileUsernameRequest):
     cleaned_sec = (req.sec_uid or "").strip()
     cleaned_country = (req.country or "").strip().upper()
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("""
-        UPDATE gpm_profiles 
-        SET tiktok_username = ?,
-            tiktok_nickname = COALESCE(NULLIF(?, ''), tiktok_nickname),
-            tiktok_uid = COALESCE(NULLIF(?, ''), tiktok_uid),
-            sec_uid = COALESCE(NULLIF(?, ''), sec_uid),
-            browser_type = COALESCE(NULLIF(?, ''), browser_type),
-            platform = COALESCE(NULLIF(?, ''), platform),
-            country = ?,
-            group_name = CASE WHEN ? IS NOT NULL THEN ? ELSE group_name END,
-            campaign = CASE WHEN ? IS NOT NULL THEN ? ELSE campaign END,
-            total_views = CASE WHEN ? IS NOT NULL AND ? >= 0 THEN ? ELSE total_views END
-        WHERE gpm_id = ?
-    """, (cleaned_u, cleaned_nick, cleaned_uid, cleaned_sec, req.browser_type or 'gpm', req.platform or 'tiktok', cleaned_country,
-          req.group_name, (req.group_name or "").strip() if req.group_name is not None else None,
-          req.campaign, (req.campaign or "").strip() if req.campaign is not None else None,
-          req.total_views, req.total_views if req.total_views is not None else -1, int(req.total_views) if req.total_views is not None else 0,
-          gpm_id))
-    conn.commit()
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("""
+            UPDATE gpm_profiles 
+            SET tiktok_username = ?,
+                tiktok_nickname = COALESCE(NULLIF(?, ''), tiktok_nickname),
+                tiktok_uid = COALESCE(NULLIF(?, ''), tiktok_uid),
+                sec_uid = COALESCE(NULLIF(?, ''), sec_uid),
+                browser_type = COALESCE(NULLIF(?, ''), browser_type),
+                platform = COALESCE(NULLIF(?, ''), platform),
+                country = ?,
+                group_name = CASE WHEN ? IS NOT NULL THEN ? ELSE group_name END,
+                campaign = CASE WHEN ? IS NOT NULL THEN ? ELSE campaign END,
+                total_views = CASE WHEN ? IS NOT NULL AND ? >= 0 THEN ? ELSE total_views END
+            WHERE gpm_id = ?
+        """, (cleaned_u, cleaned_nick, cleaned_uid, cleaned_sec, req.browser_type or 'gpm', req.platform or 'tiktok', cleaned_country,
+              req.group_name, (req.group_name or "").strip() if req.group_name is not None else None,
+              req.campaign, (req.campaign or "").strip() if req.campaign is not None else None,
+              req.total_views, req.total_views if req.total_views is not None else -1, int(req.total_views) if req.total_views is not None else 0,
+              gpm_id))
+        conn.commit()
+        conn.close()
+    finally:
+        conn.close()
 
     wireproxy_assigned = False
     wireproxy_url = None
     try:
-        from backend.modules.wireproxy_manager import wireproxy_manager
+        from backend.modules.proxy_pool import proxy_pool_manager
         if cleaned_country and cleaned_country != "NONE":
-            wireproxy_url = wireproxy_manager.get_proxy_for_country(cleaned_country)
+            item = proxy_pool_manager.get_proxy_for_country(cleaned_country)
+            wireproxy_url = item.raw_proxy_url if item else None
             if wireproxy_url:
                 conn = get_connection()
-                c = conn.cursor()
-                c.execute("UPDATE gpm_profiles SET raw_proxy = ? WHERE gpm_id = ?", (wireproxy_url, gpm_id))
-                conn.commit()
-                conn.close()
+                try:
+                    c = conn.cursor()
+                    c.execute("UPDATE gpm_profiles SET raw_proxy = ? WHERE gpm_id = ?", (wireproxy_url, gpm_id))
+                    conn.commit()
+                    conn.close()
+                finally:
+                    conn.close()
 
                 if gpm_client.update_profile_proxy(gpm_id, wireproxy_url):
                     wireproxy_assigned = True
-                    log_event("INFO", f"⚡ Đã tự động gán proxy WireGuard ({wireproxy_url}) cho GPM profile {gpm_id}")
+                    log_event("INFO", f"⚡ Đã tự động gán proxy ({wireproxy_url}) cho GPM profile {gpm_id}")
         elif cleaned_country == "NONE":
             conn = get_connection()
-            c = conn.cursor()
-            c.execute("UPDATE gpm_profiles SET raw_proxy = '' WHERE gpm_id = ?", (gpm_id,))
-            conn.commit()
-            conn.close()
+            try:
+                c = conn.cursor()
+                c.execute("UPDATE gpm_profiles SET raw_proxy = '' WHERE gpm_id = ?", (gpm_id,))
+                conn.commit()
+                conn.close()
+            finally:
+                conn.close()
             gpm_client.update_profile_proxy(gpm_id, "")
     except Exception as wp_err:
-        log_event("WARNING", f"Lỗi gán proxy WireGuard tự động: {wp_err}")
+        log_event("WARNING", f"Lỗi gán proxy tự động: {wp_err}")
 
     log_event("INFO", f"Đã cập nhật TikTok username @{cleaned_u} ({cleaned_nick}) - Quốc gia: {cleaned_country or 'Mặc định'} cho GPM profile {gpm_id}")
     return {
@@ -4748,43 +5022,48 @@ def update_profile_username(gpm_id: str, req: UpdateProfileUsernameRequest):
 def update_profile_country(gpm_id: str, req: UpdateProfileCountryRequest):
     cleaned_country = (req.country or "").strip().upper()
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("UPDATE gpm_profiles SET country = ? WHERE gpm_id = ?", (cleaned_country, gpm_id))
-    conn.commit()
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("UPDATE gpm_profiles SET country = ? WHERE gpm_id = ?", (cleaned_country, gpm_id))
+        conn.commit()
+        conn.close()
+    finally:
+        conn.close()
 
     proxy_assigned = False
     proxy_url = None
     gpm_synced = False
     try:
         from backend.modules.proxy_pool import proxy_pool_manager
-        from backend.modules.wireproxy_manager import wireproxy_manager
 
         if cleaned_country and cleaned_country != "NONE":
-            # Ưu tiên lấy từ kho IP Proxy tĩnh (Webshare / Datacenter)
             item = proxy_pool_manager.get_proxy_for_country(cleaned_country)
             if item:
                 proxy_url = item.raw_proxy_url
-            else:
-                proxy_url = wireproxy_manager.get_proxy_for_country(cleaned_country)
 
             if proxy_url:
                 proxy_assigned = True
                 conn = get_connection()
-                c = conn.cursor()
-                c.execute("UPDATE gpm_profiles SET raw_proxy = ? WHERE gpm_id = ?", (proxy_url, gpm_id))
-                conn.commit()
-                conn.close()
+                try:
+                    c = conn.cursor()
+                    c.execute("UPDATE gpm_profiles SET raw_proxy = ? WHERE gpm_id = ?", (proxy_url, gpm_id))
+                    conn.commit()
+                    conn.close()
+                finally:
+                    conn.close()
 
                 if gpm_client.update_profile_proxy(gpm_id, proxy_url):
                     gpm_synced = True
                     log_event("INFO", f"⚡ Đã tự động gán proxy ({proxy_url}) cho GPM profile {gpm_id}")
         elif cleaned_country == "NONE" or not cleaned_country:
             conn = get_connection()
-            c = conn.cursor()
-            c.execute("UPDATE gpm_profiles SET raw_proxy = '' WHERE gpm_id = ?", (gpm_id,))
-            conn.commit()
-            conn.close()
+            try:
+                c = conn.cursor()
+                c.execute("UPDATE gpm_profiles SET raw_proxy = '' WHERE gpm_id = ?", (gpm_id,))
+                conn.commit()
+                conn.close()
+            finally:
+                conn.close()
 
             gpm_client.update_profile_proxy(gpm_id, "")
             gpm_synced = True
@@ -4863,35 +5142,32 @@ def batch_assign_wireproxy(req: BatchAssignCountryRequest):
         raise HTTPException(status_code=400, detail="Mã quốc gia không được để trống")
 
     from backend.modules.proxy_pool import proxy_pool_manager
-    from backend.modules.wireproxy_manager import wireproxy_manager
 
     conn = get_connection()
-    cursor = conn.cursor()
-    success_count = 0
-    gpm_updated = 0
-    assigned_proxies = []
+    try:
+        cursor = conn.cursor()
+        success_count = 0
+        gpm_updated = 0
+        assigned_proxies = []
 
-    for gid in req.gpm_ids:
-        proxy_url = None
-        if country != "NONE":
-            item = proxy_pool_manager.get_proxy_for_country(country)
-            if item:
-                proxy_url = item.raw_proxy_url
-            else:
-                proxy_url = wireproxy_manager.get_proxy_for_country(country)
-        else:
+        for gid in req.gpm_ids:
             proxy_url = ""
+            if country != "NONE":
+                item = proxy_pool_manager.get_proxy_for_country(country)
+                proxy_url = item.raw_proxy_url if item else ""
 
-        cursor.execute("UPDATE gpm_profiles SET country = ?, raw_proxy = ? WHERE gpm_id = ?", (country, proxy_url, gid))
-        success_count += 1
-        if proxy_url or country == "NONE":
-            if gpm_client.update_profile_proxy(gid, proxy_url):
-                gpm_updated += 1
-        if proxy_url:
-            assigned_proxies.append(proxy_url)
+            cursor.execute("UPDATE gpm_profiles SET country = ?, raw_proxy = ? WHERE gpm_id = ?", (country, proxy_url, gid))
+            success_count += 1
+            if proxy_url or country == "NONE":
+                if gpm_client.update_profile_proxy(gid, proxy_url):
+                    gpm_updated += 1
+            if proxy_url:
+                assigned_proxies.append(proxy_url)
 
-    conn.commit()
-    conn.close()
+        conn.commit()
+        conn.close()
+    finally:
+        conn.close()
 
     log_event("INFO", f"Đã gán quốc gia {country} cho {success_count} profiles (GPMLogin đã đồng bộ: {gpm_updated})")
     return {
@@ -4901,66 +5177,6 @@ def batch_assign_wireproxy(req: BatchAssignCountryRequest):
         "country": country,
         "sample_proxy": assigned_proxies[0] if assigned_proxies else ""
     }
-
-@app.get("/api/vpn/wireproxy/status")
-def get_wireproxy_status():
-    from backend.modules.wireproxy_manager import wireproxy_manager
-    from backend.modules.proxy_pool import proxy_pool_manager
-    from backend.config import VPN_CONFIGS_DIR
-    configs = [f.name for f in VPN_CONFIGS_DIR.glob("*.conf")]
-    txt_configs = [f.name for f in VPN_CONFIGS_DIR.glob("*.txt")]
-    return {
-        "active_proxies": wireproxy_manager.get_status(),
-        "config_files": configs,
-        "txt_config_files": txt_configs,
-        "config_folder": str(VPN_CONFIGS_DIR),
-        "total_configs": len(configs) + len(txt_configs),
-        "proxy_pool": proxy_pool_manager.get_summary()
-    }
-
-@app.post("/api/vpn/wireproxy/rescan")
-def rescan_wireproxy():
-    from backend.modules.wireproxy_manager import wireproxy_manager
-    return wireproxy_manager.start_all()
-
-@app.delete("/api/vpn/wireproxy/{proxy_id}")
-@app.post("/api/vpn/wireproxy/delete/{proxy_id}")
-def delete_wireproxy(proxy_id: str):
-    from backend.modules.wireproxy_manager import wireproxy_manager
-    meta = wireproxy_manager.proxies.get(proxy_id)
-    old_proxy_url = meta.get("proxy_url") if meta else None
-
-    res = wireproxy_manager.delete_proxy(proxy_id)
-    if not res.get("success"):
-        raise HTTPException(status_code=400, detail=res.get("error", "Lỗi xoá proxy"))
-
-    if old_proxy_url:
-        try:
-            conn = get_connection()
-            c = conn.cursor()
-            c.execute("SELECT gpm_id, country FROM gpm_profiles WHERE raw_proxy = ?", (old_proxy_url,))
-            affected = c.fetchall()
-            for row in affected:
-                gid = row["gpm_id"]
-                cntry = row["country"]
-                new_proxy = wireproxy_manager.get_proxy_for_country(cntry) if cntry else None
-                if new_proxy:
-                    c.execute("UPDATE gpm_profiles SET raw_proxy = ? WHERE gpm_id = ?", (new_proxy, gid))
-                    gpm_client.update_profile_proxy(gid, new_proxy)
-                else:
-                    c.execute("UPDATE gpm_profiles SET raw_proxy = NULL, country = NULL WHERE gpm_id = ?", (gid,))
-                    gpm_client.update_profile_proxy(gid, "")
-            conn.commit()
-            conn.close()
-        except Exception as db_err:
-            log_event("WARNING", f"Lỗi cập nhật profile sau khi xoá proxy: {db_err}")
-
-    return res
-
-@app.post("/api/vpn/wireproxy/test/{country}")
-def test_wireproxy_country(country: str):
-    from backend.modules.wireproxy_manager import wireproxy_manager
-    return wireproxy_manager.test_proxy(country)
 
 @app.post("/api/vpn/wireproxy/open-folder")
 def open_wireproxy_folder():
@@ -4979,10 +5195,13 @@ def connect_profile_proton_vpn(gpm_id: str, req: Optional[ConnectProtonVpnReques
 
     if not country:
         conn = get_connection()
-        cur = conn.cursor()
-        cur.execute("SELECT country FROM gpm_profiles WHERE gpm_id = ?", (gpm_id,))
-        row = cur.fetchone()
-        conn.close()
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT country FROM gpm_profiles WHERE gpm_id = ?", (gpm_id,))
+            row = cur.fetchone()
+            conn.close()
+        finally:
+            conn.close()
         if row and row["country"]:
             country = row["country"]
         else:
@@ -5001,17 +5220,20 @@ def update_profile_notify_status(gpm_id: str, req: UpdateProfileNotifyStatusRequ
         raise HTTPException(status_code=400, detail="Trạng thái không hợp lệ (phải là tracking, sent, hoặc muted)")
     
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT name FROM gpm_profiles WHERE gpm_id = ?", (gpm_id,))
-    row = cursor.fetchone()
-    if not row:
-        conn.close()
-        raise HTTPException(status_code=404, detail="Không tìm thấy profile GPMLogin")
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT name FROM gpm_profiles WHERE gpm_id = ?", (gpm_id,))
+        row = cursor.fetchone()
+        if not row:
+            conn.close()
+            raise HTTPException(status_code=404, detail="Không tìm thấy profile GPMLogin")
     
-    profile_name = row["name"]
-    cursor.execute("UPDATE gpm_profiles SET notify_status = ? WHERE gpm_id = ?", (status, gpm_id))
-    conn.commit()
-    conn.close()
+        profile_name = row["name"]
+        cursor.execute("UPDATE gpm_profiles SET notify_status = ? WHERE gpm_id = ?", (status, gpm_id))
+        conn.commit()
+        conn.close()
+    finally:
+        conn.close()
 
     status_labels = {
         "tracking": "Đang theo dõi",
@@ -5031,17 +5253,20 @@ def update_profile_creator_program(gpm_id: str, req: UpdateCreatorProgramRequest
         raise HTTPException(status_code=400, detail="Trạng thái Creator Program không hợp lệ")
 
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT name FROM gpm_profiles WHERE gpm_id = ?", (gpm_id,))
-    row = cursor.fetchone()
-    if not row:
-        conn.close()
-        raise HTTPException(status_code=404, detail="Không tìm thấy profile GPMLogin")
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT name FROM gpm_profiles WHERE gpm_id = ?", (gpm_id,))
+        row = cursor.fetchone()
+        if not row:
+            conn.close()
+            raise HTTPException(status_code=404, detail="Không tìm thấy profile GPMLogin")
 
-    profile_name = row["name"]
-    cursor.execute("UPDATE gpm_profiles SET creator_program = ? WHERE gpm_id = ?", (status, gpm_id))
-    conn.commit()
-    conn.close()
+        profile_name = row["name"]
+        cursor.execute("UPDATE gpm_profiles SET creator_program = ? WHERE gpm_id = ?", (status, gpm_id))
+        conn.commit()
+        conn.close()
+    finally:
+        conn.close()
     log_event("INFO", f"Đã cập nhật trạng thái Creator Program cho profile '{profile_name}' thành: {status}")
     return {"status": "success", "gpm_id": gpm_id, "creator_program": status}
 
@@ -5057,35 +5282,41 @@ def update_profile_flop_status(gpm_id: str, req: UpdateFlopStatusRequest):
         raise HTTPException(status_code=400, detail="Trạng thái Flop không hợp lệ (0_view, 200_view, good, unstable, new)")
 
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT id, name FROM gpm_profiles WHERE gpm_id = ?", (gpm_id,))
-    row = cursor.fetchone()
-    if not row:
-        conn.close()
-        raise HTTPException(status_code=404, detail="Không tìm thấy profile GPMLogin")
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id, name FROM gpm_profiles WHERE gpm_id = ?", (gpm_id,))
+        row = cursor.fetchone()
+        if not row:
+            conn.close()
+            raise HTTPException(status_code=404, detail="Không tìm thấy profile GPMLogin")
 
-    profile_name = row["name"]
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    cursor.execute("""
-        UPDATE gpm_profiles SET
-            flop_status = ?,
-            flop_since = ?,
-            consecutive_0_count = 0,
-            flop_recovering = 0
-        WHERE gpm_id = ?
-    """, (status, now_str, gpm_id))
-    conn.commit()
-    conn.close()
+        profile_name = row["name"]
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        cursor.execute("""
+            UPDATE gpm_profiles SET
+                flop_status = ?,
+                flop_since = ?,
+                consecutive_0_count = 0,
+                flop_recovering = 0
+            WHERE gpm_id = ?
+        """, (status, now_str, gpm_id))
+        conn.commit()
+        conn.close()
+    finally:
+        conn.close()
     log_event("INFO", f"Đã cập nhật tình trạng Flop thủ công cho profile '{profile_name}' thành: {status}")
     return {"status": "success", "gpm_id": gpm_id, "flop_status": status, "flop_since": now_str}
 
 @app.post("/api/profiles/{gpm_id}/sync-videos")
 def sync_profile_videos_endpoint(gpm_id: str, req: SyncProfileVideosRequest):
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT id, name FROM gpm_profiles WHERE gpm_id = ?", (gpm_id,))
-    row = cursor.fetchone()
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id, name FROM gpm_profiles WHERE gpm_id = ?", (gpm_id,))
+        row = cursor.fetchone()
+        conn.close()
+    finally:
+        conn.close()
     if not row:
         raise HTTPException(status_code=404, detail="Không tìm thấy profile GPMLogin")
 
@@ -5097,10 +5328,13 @@ def sync_profile_videos_endpoint(gpm_id: str, req: SyncProfileVideosRequest):
 @app.post("/api/profiles/{gpm_id}/recalculate-flop")
 def recalculate_profile_flop_endpoint(gpm_id: str):
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT id, name FROM gpm_profiles WHERE gpm_id = ?", (gpm_id,))
-    row = cursor.fetchone()
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id, name FROM gpm_profiles WHERE gpm_id = ?", (gpm_id,))
+        row = cursor.fetchone()
+        conn.close()
+    finally:
+        conn.close()
     if not row:
         raise HTTPException(status_code=404, detail="Không tìm thấy profile GPMLogin")
 
@@ -5144,13 +5378,16 @@ def save_follower_scheduler_settings(req: FollowerSchedulerRequest):
     try:
         from backend.database import set_setting, recalculate_profiles_eligibility
         conn = get_connection()
-        cursor = conn.cursor()
-        cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('follower_scan_enabled', ?)", ("1" if req.enabled else "0",))
-        cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('follower_scan_mode', ?)", (req.mode,))
-        cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('follower_scan_times', ?)", (req.times or "08:00, 20:00",))
-        cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('follower_scan_interval_hours', ?)", (str(req.interval_hours or 6),))
-        conn.commit()
-        conn.close()
+        try:
+            cursor = conn.cursor()
+            cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('follower_scan_enabled', ?)", ("1" if req.enabled else "0",))
+            cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('follower_scan_mode', ?)", (req.mode,))
+            cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('follower_scan_times', ?)", (req.times or "08:00, 20:00",))
+            cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('follower_scan_interval_hours', ?)", (str(req.interval_hours or 6),))
+            conn.commit()
+            conn.close()
+        finally:
+            conn.close()
 
         if req.profile_sync_concurrent_workers is not None:
             p_workers = max(1, min(10, req.profile_sync_concurrent_workers))
@@ -5201,13 +5438,16 @@ def save_system_tray_settings(req: SystemTraySettingsRequest):
 @app.get("/api/telegram/channels")
 def get_telegram_channels():
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute(
-        "SELECT id, name, chat_id, is_active, notify_10k, notify_issues, notify_daily_report, daily_report_time, last_daily_report, created_at "
-        "FROM telegram_channels ORDER BY id ASC"
-    )
-    rows = cursor.fetchall()
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT id, name, chat_id, is_active, notify_10k, notify_issues, notify_daily_report, daily_report_time, last_daily_report, created_at "
+            "FROM telegram_channels ORDER BY id ASC"
+        )
+        rows = cursor.fetchall()
+        conn.close()
+    finally:
+        conn.close()
     channels = [dict(r) for r in rows]
     return {
         "status": "success",
@@ -5226,24 +5466,27 @@ def create_telegram_channel(req: TelegramChannelCreateRequest):
         raise HTTPException(status_code=400, detail="Chat ID không được để trống")
 
     conn = get_connection()
-    cursor = conn.cursor()
-    is_active_int = 1 if req.is_active else 0
-    notify_10k_int = 1 if req.notify_10k else 0
-    notify_issues_int = 1 if req.notify_issues else 0
-    notify_daily_int = 1 if req.notify_daily_report else 0
-    daily_time = (req.daily_report_time or "21:00").strip()
-    if daily_time and not is_valid_hhmm(daily_time):
-        raise HTTPException(status_code=400, detail="Khung giờ báo cáo phải có định dạng HH:MM (00:00 - 23:59)!")
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        cursor = conn.cursor()
+        is_active_int = 1 if req.is_active else 0
+        notify_10k_int = 1 if req.notify_10k else 0
+        notify_issues_int = 1 if req.notify_issues else 0
+        notify_daily_int = 1 if req.notify_daily_report else 0
+        daily_time = (req.daily_report_time or "21:00").strip()
+        if daily_time and not is_valid_hhmm(daily_time):
+            raise HTTPException(status_code=400, detail="Khung giờ báo cáo phải có định dạng HH:MM (00:00 - 23:59)!")
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-    cursor.execute(
-        "INSERT INTO telegram_channels (name, chat_id, is_active, notify_10k, notify_issues, notify_daily_report, daily_report_time, created_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        (name, chat_id, is_active_int, notify_10k_int, notify_issues_int, notify_daily_int, daily_time, now_str)
-    )
-    new_id = cursor.lastrowid
-    conn.commit()
-    conn.close()
+        cursor.execute(
+            "INSERT INTO telegram_channels (name, chat_id, is_active, notify_10k, notify_issues, notify_daily_report, daily_report_time, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (name, chat_id, is_active_int, notify_10k_int, notify_issues_int, notify_daily_int, daily_time, now_str)
+        )
+        new_id = cursor.lastrowid
+        conn.commit()
+        conn.close()
+    finally:
+        conn.close()
 
     log_event("INFO", f"Đã thêm kênh Telegram mới: {name} ({chat_id})")
     return {
@@ -5276,23 +5519,26 @@ def update_telegram_channel(channel_id: int, req: TelegramChannelUpdateRequest):
         raise HTTPException(status_code=400, detail="Khung giờ báo cáo phải có định dạng HH:MM (00:00 - 23:59)!")
 
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT id FROM telegram_channels WHERE id = ?", (channel_id,))
-    if not cursor.fetchone():
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id FROM telegram_channels WHERE id = ?", (channel_id,))
+        if not cursor.fetchone():
+            conn.close()
+            raise HTTPException(status_code=404, detail="Không tìm thấy kênh Telegram")
+
+        is_active_int = 1 if req.is_active else 0
+        notify_10k_int = 1 if req.notify_10k else 0
+        notify_issues_int = 1 if req.notify_issues else 0
+        notify_daily_int = 1 if req.notify_daily_report else 0
+
+        cursor.execute(
+            "UPDATE telegram_channels SET name = ?, chat_id = ?, is_active = ?, notify_10k = ?, notify_issues = ?, notify_daily_report = ?, daily_report_time = ? WHERE id = ?",
+            (name, chat_id, is_active_int, notify_10k_int, notify_issues_int, notify_daily_int, daily_time, channel_id)
+        )
+        conn.commit()
         conn.close()
-        raise HTTPException(status_code=404, detail="Không tìm thấy kênh Telegram")
-
-    is_active_int = 1 if req.is_active else 0
-    notify_10k_int = 1 if req.notify_10k else 0
-    notify_issues_int = 1 if req.notify_issues else 0
-    notify_daily_int = 1 if req.notify_daily_report else 0
-
-    cursor.execute(
-        "UPDATE telegram_channels SET name = ?, chat_id = ?, is_active = ?, notify_10k = ?, notify_issues = ?, notify_daily_report = ?, daily_report_time = ? WHERE id = ?",
-        (name, chat_id, is_active_int, notify_10k_int, notify_issues_int, notify_daily_int, daily_time, channel_id)
-    )
-    conn.commit()
-    conn.close()
+    finally:
+        conn.close()
 
     log_event("INFO", f"Đã cập nhật kênh Telegram #{channel_id}: {name} ({chat_id}) - Bật: {bool(is_active_int)}")
     return {
@@ -5313,17 +5559,20 @@ def update_telegram_channel(channel_id: int, req: TelegramChannelUpdateRequest):
 @app.patch("/api/telegram/channels/{channel_id}/toggle")
 def toggle_telegram_channel(channel_id: int):
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT id, name, is_active FROM telegram_channels WHERE id = ?", (channel_id,))
-    row = cursor.fetchone()
-    if not row:
-        conn.close()
-        raise HTTPException(status_code=404, detail="Không tìm thấy kênh Telegram")
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id, name, is_active FROM telegram_channels WHERE id = ?", (channel_id,))
+        row = cursor.fetchone()
+        if not row:
+            conn.close()
+            raise HTTPException(status_code=404, detail="Không tìm thấy kênh Telegram")
 
-    new_active = 0 if row["is_active"] else 1
-    cursor.execute("UPDATE telegram_channels SET is_active = ? WHERE id = ?", (new_active, channel_id))
-    conn.commit()
-    conn.close()
+        new_active = 0 if row["is_active"] else 1
+        cursor.execute("UPDATE telegram_channels SET is_active = ? WHERE id = ?", (new_active, channel_id))
+        conn.commit()
+        conn.close()
+    finally:
+        conn.close()
 
     action_str = "BẬT" if new_active == 1 else "TẮT"
     log_event("INFO", f"Đã {action_str} nhận thông báo cho kênh Telegram: {row['name']} (#{channel_id})")
@@ -5337,17 +5586,20 @@ def toggle_telegram_channel(channel_id: int):
 @app.delete("/api/telegram/channels/{channel_id}")
 def delete_telegram_channel(channel_id: int):
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT id, name FROM telegram_channels WHERE id = ?", (channel_id,))
-    row = cursor.fetchone()
-    if not row:
-        conn.close()
-        raise HTTPException(status_code=404, detail="Không tìm thấy kênh Telegram")
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id, name FROM telegram_channels WHERE id = ?", (channel_id,))
+        row = cursor.fetchone()
+        if not row:
+            conn.close()
+            raise HTTPException(status_code=404, detail="Không tìm thấy kênh Telegram")
 
-    ch_name = row["name"]
-    cursor.execute("DELETE FROM telegram_channels WHERE id = ?", (channel_id,))
-    conn.commit()
-    conn.close()
+        ch_name = row["name"]
+        cursor.execute("DELETE FROM telegram_channels WHERE id = ?", (channel_id,))
+        conn.commit()
+        conn.close()
+    finally:
+        conn.close()
 
     log_event("INFO", f"Đã xóa kênh Telegram: {ch_name} (#{channel_id})")
     return {
@@ -5358,10 +5610,13 @@ def delete_telegram_channel(channel_id: int):
 @app.post("/api/telegram/channels/{channel_id}/test")
 def test_specific_telegram_channel(channel_id: int, mode: Optional[str] = "connection"):
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT id, name, chat_id, notify_10k, notify_issues, notify_daily_report, daily_report_time FROM telegram_channels WHERE id = ?", (channel_id,))
-    row = cursor.fetchone()
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id, name, chat_id, notify_10k, notify_issues, notify_daily_report, daily_report_time FROM telegram_channels WHERE id = ?", (channel_id,))
+        row = cursor.fetchone()
+        conn.close()
+    finally:
+        conn.close()
     if not row:
         raise HTTPException(status_code=404, detail="Không tìm thấy kênh Telegram")
 
@@ -5445,10 +5700,13 @@ def send_telegram_issue_alert(req: TelegramSendIssueRequest):
     target_chat = None
     if req.channel_id:
         conn = get_connection()
-        cursor = conn.cursor()
-        cursor.execute("SELECT chat_id FROM telegram_channels WHERE id = ?", (req.channel_id,))
-        row = cursor.fetchone()
-        conn.close()
+        try:
+            cursor = conn.cursor()
+            cursor.execute("SELECT chat_id FROM telegram_channels WHERE id = ?", (req.channel_id,))
+            row = cursor.fetchone()
+            conn.close()
+        finally:
+            conn.close()
         if row:
             target_chat = row["chat_id"]
 
@@ -5493,10 +5751,13 @@ def send_daily_report_now(req: Optional[TelegramSendReportRequest] = None):
         rep_date = req.report_date
         if req.channel_id:
             conn = get_connection()
-            cursor = conn.cursor()
-            cursor.execute("SELECT chat_id FROM telegram_channels WHERE id = ?", (req.channel_id,))
-            row = cursor.fetchone()
-            conn.close()
+            try:
+                cursor = conn.cursor()
+                cursor.execute("SELECT chat_id FROM telegram_channels WHERE id = ?", (req.channel_id,))
+                row = cursor.fetchone()
+                conn.close()
+            finally:
+                conn.close()
             if row:
                 target_chat = row["chat_id"]
 
@@ -5515,10 +5776,13 @@ def get_api_keys():
     import os
     import backend.config as cfg
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT key, value FROM settings")
-    db_settings = dict(cursor.fetchall())
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT key, value FROM settings")
+        db_settings = dict(cursor.fetchall())
+        conn.close()
+    finally:
+        conn.close()
 
     raw = (db_settings.get("YOUTUBE_API_KEYS") or db_settings.get("YOUTUBE_API_KEY") or os.getenv("YOUTUBE_API_KEYS") or os.getenv("YOUTUBE_API_KEY") or "").strip()
     deepseek = (db_settings.get("DEEPSEEK_API_KEY") or os.getenv("DEEPSEEK_API_KEY") or cfg.DEEPSEEK_API_KEY or "").strip()
@@ -5592,6 +5856,7 @@ def get_api_keys():
         "follower_threshold_youtube": thresholds["youtube"],
         "follower_threshold_facebook": thresholds["facebook"],
         "invisible_browser_automation": os.getenv("INVISIBLE_BROWSER_AUTOMATION", db_settings.get("INVISIBLE_BROWSER_AUTOMATION", "true")).lower() in ("true", "1", "yes"),
+        "omocaptcha_api_key": (db_settings.get("OMOCAPTCHA_API_KEY") or os.getenv("OMOCAPTCHA_API_KEY") or "").strip(),
     }
 
 @app.post("/api/settings/keys")
@@ -5676,6 +5941,8 @@ def save_api_keys(req: SaveApiKeysRequest):
         updates["follower_threshold_facebook"] = str(max(1, req.follower_threshold_facebook))
     if req.invisible_browser_automation is not None:
         updates["INVISIBLE_BROWSER_AUTOMATION"] = "true" if req.invisible_browser_automation else "false"
+    if req.omocaptcha_api_key is not None:
+        updates["OMOCAPTCHA_API_KEY"] = req.omocaptcha_api_key.strip()
 
     # 1. Save to .env file
     save_env_config(updates)
@@ -5683,11 +5950,14 @@ def save_api_keys(req: SaveApiKeysRequest):
     # 2. Persist to SQLite settings table
     try:
         conn = get_connection()
-        cursor = conn.cursor()
-        for k, v in updates.items():
-            cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (k, str(v)))
-        conn.commit()
-        conn.close()
+        try:
+            cursor = conn.cursor()
+            for k, v in updates.items():
+                cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (k, str(v)))
+            conn.commit()
+            conn.close()
+        finally:
+            conn.close()
 
         # Tự động tính toán lại cờ chuẩn điều kiện cho dàn profile
         from backend.database import recalculate_profiles_eligibility
@@ -5731,10 +6001,13 @@ def save_threshold_settings(req: ThresholdSettingsRequest):
 @app.get("/api/settings/ui-preferences")
 def get_ui_preferences():
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT key, value FROM settings WHERE key IN ('APP_LANGUAGE', 'APP_THEME')")
-    rows = dict(cursor.fetchall())
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT key, value FROM settings WHERE key IN ('APP_LANGUAGE', 'APP_THEME')")
+        rows = dict(cursor.fetchall())
+        conn.close()
+    finally:
+        conn.close()
     return {
         "status": "success",
         "success": True,
@@ -5745,13 +6018,16 @@ def get_ui_preferences():
 @app.post("/api/settings/ui-preferences")
 def set_ui_preferences(req: UIPreferencesRequest):
     conn = get_connection()
-    cursor = conn.cursor()
-    if req.language and req.language in ("vi", "en", "zh"):
-        cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('APP_LANGUAGE', ?)", (req.language,))
-    if req.theme and req.theme in ("dark", "light"):
-        cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('APP_THEME', ?)", (req.theme,))
-    conn.commit()
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        if req.language and req.language in ("vi", "en", "zh"):
+            cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('APP_LANGUAGE', ?)", (req.language,))
+        if req.theme and req.theme in ("dark", "light"):
+            cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('APP_THEME', ?)", (req.theme,))
+        conn.commit()
+        conn.close()
+    finally:
+        conn.close()
     return {"status": "success", "success": True}
 
 class UpdateSchedulerSettingsRequest(BaseModel):
@@ -5769,7 +6045,7 @@ class UpdateSchedulerSettingsRequest(BaseModel):
     stuck_timeout_minutes: int = 15
     min_account_cooldown_minutes: Optional[int] = 60
     max_parallel_uploads: Optional[int] = 1
-    rss_concurrent_workers: Optional[int] = 15
+    rss_concurrent_workers: Optional[int] = 3
     profile_sync_concurrent_workers: Optional[int] = 3
     download_dir: Optional[str] = None
     render_dir: Optional[str] = None
@@ -5778,10 +6054,13 @@ class UpdateSchedulerSettingsRequest(BaseModel):
 def get_default_settings():
     """Retrieve saved folder defaults and general configurations from SQLite."""
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT key, value FROM settings")
-    settings_dict = dict(cursor.fetchall())
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT key, value FROM settings")
+        settings_dict = dict(cursor.fetchall())
+        conn.close()
+    finally:
+        conn.close()
 
     appdata_dl = str(DEFAULT_DOWNLOADS_DIR).replace("\\", "/")
     appdata_rd = str(DEFAULT_RENDERED_DIR).replace("\\", "/")
@@ -5803,10 +6082,13 @@ def get_default_settings():
 def get_scheduler_settings():
     """Get current scheduler configuration."""
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT key, value FROM settings")
-    settings_dict = dict(cursor.fetchall())
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT key, value FROM settings")
+        settings_dict = dict(cursor.fetchall())
+        conn.close()
+    finally:
+        conn.close()
 
     appdata_dl = str(DEFAULT_DOWNLOADS_DIR).replace("\\", "/")
     appdata_rd = str(DEFAULT_RENDERED_DIR).replace("\\", "/")
@@ -5829,7 +6111,7 @@ def get_scheduler_settings():
         "stuck_timeout_minutes": int(settings_dict.get("upload_stuck_timeout_minutes", getattr(scheduler, "stuck_timeout_minutes", 15))),
         "min_account_cooldown_minutes": int(settings_dict.get("min_account_cooldown_minutes", getattr(scheduler, "min_account_cooldown_minutes", 60))),
         "max_parallel_uploads": int(settings_dict.get("max_parallel_uploads", getattr(scheduler, "max_parallel_uploads", 1))),
-        "rss_concurrent_workers": int(settings_dict.get("rss_concurrent_workers", getattr(scheduler, "rss_concurrent_workers", 15))),
+        "rss_concurrent_workers": int(settings_dict.get("rss_concurrent_workers", getattr(scheduler, "rss_concurrent_workers", 3))),
         "profile_sync_concurrent_workers": int(settings_dict.get("profile_sync_concurrent_workers", getattr(scheduler, "profile_sync_concurrent_workers", 3))),
         "scheduler_running": scheduler.is_running
     }
@@ -5880,49 +6162,52 @@ def update_scheduler_settings(req: UpdateSchedulerSettingsRequest):
     )
     try:
         conn = get_connection()
-        cursor = conn.cursor()
-        cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('scheduler_interval_minutes', ?)", (str(req.interval_minutes),))
-        cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('upload_interval_seconds', ?)", (str(req.upload_interval_seconds),))
-        cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('auto_download', ?)", ("1" if req.auto_download else "0",))
-        cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('auto_render', ?)", ("1" if req.auto_render else "0",))
-        cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('save_by_channel_folder', ?)", ("1" if req.save_by_channel_folder else "0",))
-        cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('max_videos_per_scan', ?)", (str(req.max_videos_per_scan),))
-        cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('channel_delay_seconds', ?)", (str(req.channel_delay_seconds),))
-        cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('upload_auto_retry', ?)", ("1" if req.auto_retry_enabled else "0",))
-        cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('upload_max_retries', ?)", (str(req.max_retries),))
-        cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('upload_retry_delay_minutes', ?)", (str(req.retry_delay_minutes),))
-        cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('watchdog_enabled', ?)", ("1" if req.watchdog_enabled else "0",))
-        cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('upload_stuck_timeout_minutes', ?)", (str(req.stuck_timeout_minutes),))
-        if req.min_account_cooldown_minutes is not None:
-            cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('min_account_cooldown_minutes', ?)", (str(req.min_account_cooldown_minutes),))
-        if req.max_parallel_uploads is not None:
-            cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('max_parallel_uploads', ?)", (str(req.max_parallel_uploads),))
-        if req.rss_concurrent_workers is not None:
-            cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('rss_concurrent_workers', ?)", (str(req.rss_concurrent_workers),))
-        if req.profile_sync_concurrent_workers is not None:
-            cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('profile_sync_concurrent_workers', ?)", (str(req.profile_sync_concurrent_workers),))
-        if req.download_dir is not None:
-            clean_dl = req.download_dir.strip().replace("\\", "/")
-            cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('default_download_dir', ?)", (clean_dl,))
-            if clean_dl:
-                try:
-                    os.makedirs(clean_dl, exist_ok=True)
-                except Exception:
-                    pass
-        if req.render_dir is not None:
-            clean_rd = req.render_dir.strip().replace("\\", "/")
-            cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('default_render_dir', ?)", (clean_rd,))
-            if clean_rd:
-                try:
-                    os.makedirs(clean_rd, exist_ok=True)
-                except Exception:
-                    pass
-        conn.commit()
-        conn.close()
+        try:
+            cursor = conn.cursor()
+            cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('scheduler_interval_minutes', ?)", (str(req.interval_minutes),))
+            cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('upload_interval_seconds', ?)", (str(req.upload_interval_seconds),))
+            cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('auto_download', ?)", ("1" if req.auto_download else "0",))
+            cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('auto_render', ?)", ("1" if req.auto_render else "0",))
+            cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('save_by_channel_folder', ?)", ("1" if req.save_by_channel_folder else "0",))
+            cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('max_videos_per_scan', ?)", (str(req.max_videos_per_scan),))
+            cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('channel_delay_seconds', ?)", (str(req.channel_delay_seconds),))
+            cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('upload_auto_retry', ?)", ("1" if req.auto_retry_enabled else "0",))
+            cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('upload_max_retries', ?)", (str(req.max_retries),))
+            cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('upload_retry_delay_minutes', ?)", (str(req.retry_delay_minutes),))
+            cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('watchdog_enabled', ?)", ("1" if req.watchdog_enabled else "0",))
+            cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('upload_stuck_timeout_minutes', ?)", (str(req.stuck_timeout_minutes),))
+            if req.min_account_cooldown_minutes is not None:
+                cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('min_account_cooldown_minutes', ?)", (str(req.min_account_cooldown_minutes),))
+            if req.max_parallel_uploads is not None:
+                cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('max_parallel_uploads', ?)", (str(req.max_parallel_uploads),))
+            if req.rss_concurrent_workers is not None:
+                cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('rss_concurrent_workers', ?)", (str(req.rss_concurrent_workers),))
+            if req.profile_sync_concurrent_workers is not None:
+                cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('profile_sync_concurrent_workers', ?)", (str(req.profile_sync_concurrent_workers),))
+            if req.download_dir is not None:
+                clean_dl = req.download_dir.strip().replace("\\", "/")
+                cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('default_download_dir', ?)", (clean_dl,))
+                if clean_dl:
+                    try:
+                        os.makedirs(clean_dl, exist_ok=True)
+                    except Exception:
+                        pass
+            if req.render_dir is not None:
+                clean_rd = req.render_dir.strip().replace("\\", "/")
+                cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('default_render_dir', ?)", (clean_rd,))
+                if clean_rd:
+                    try:
+                        os.makedirs(clean_rd, exist_ok=True)
+                    except Exception:
+                        pass
+            conn.commit()
+            conn.close()
+        finally:
+            conn.close()
     except Exception as e:
         log_event("WARNING", f"Lỗi lưu cấu hình scheduler vào DB: {e}")
 
-    log_event("INFO", f"Đã cập nhật cấu hình tự động: Quét RSS {req.interval_minutes}p/lần (Worker Pool: {req.rss_concurrent_workers or 15} luồng), kiểm tra Upload {req.upload_interval_seconds}s, Upload song song: {req.max_parallel_uploads or 1} luồng, Profile Sync: {req.profile_sync_concurrent_workers or 3} luồng, Giãn cách đăng nick {req.min_account_cooldown_minutes or 60}p, Auto-Retry: {'BẬT' if req.auto_retry_enabled else 'TẮT'} ({req.max_retries} lần, cách {req.retry_delay_minutes}p), Watchdog: {'BẬT' if req.watchdog_enabled else 'TẮT'} ({req.stuck_timeout_minutes}p).")
+    log_event("INFO", f"Đã cập nhật cấu hình tự động: Quét RSS {req.interval_minutes}p/lần (Worker Pool: {req.rss_concurrent_workers or 3} luồng), kiểm tra Upload {req.upload_interval_seconds}s, Upload song song: {req.max_parallel_uploads or 1} luồng, Profile Sync: {req.profile_sync_concurrent_workers or 3} luồng, Giãn cách đăng nick {req.min_account_cooldown_minutes or 60}p, Auto-Retry: {'BẬT' if req.auto_retry_enabled else 'TẮT'} ({req.max_retries} lần, cách {req.retry_delay_minutes}p), Watchdog: {'BẬT' if req.watchdog_enabled else 'TẮT'} ({req.stuck_timeout_minutes}p).")
     return {
         "status": "success",
         "message": f"Đã lưu cấu hình tự động quét ({req.interval_minutes} phút/lần) và Auto-Retry/Watchdog thành công!",
@@ -5965,69 +6250,22 @@ def test_ai_key_endpoint(req: TestAiKeyRequest):
 
 _browse_folder_lock = threading.Lock()
 
+
+class BrowseFolderRequest(BaseModel):
+    initial_dir: Optional[str] = None
+
+
 @app.post("/api/utils/browse-folder")
-def browse_folder():
-    """Mở duy nhất 1 hộp thoại chọn thư mục Windows hiện đại (không phụ thuộc tkinter để chạy ổn định trong bản .exe)."""
+def browse_folder(req: Optional[BrowseFolderRequest] = Body(default=None)):
+    """Mở duy nhất 1 hộp thoại chọn thư mục Windows Explorer hiện đại tức thì (Win32 COM IFileOpenDialog)."""
     if not _browse_folder_lock.acquire(blocking=False):
         return {"status": "busy", "message": "Hộp thoại chọn thư mục đang được mở!"}
 
     selected_path = ""
     try:
-        if sys.platform == "win32":
-            import subprocess
-            ps_script = (
-                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
-                "Add-Type -AssemblyName System.Windows.Forms; "
-                "$owner = New-Object System.Windows.Forms.Form; "
-                "$owner.TopMost = $true; "
-                "$dlg = New-Object System.Windows.Forms.FolderBrowserDialog; "
-                "$dlg.Description = 'Chon thu muc luu tru video ClipFlow'; "
-                "$dlg.UseDescriptionForTitle = $true; "
-                "$dlg.ShowNewFolderButton = $true; "
-                "if ($dlg.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { "
-                "Write-Output $dlg.SelectedPath }; "
-                "$owner.Dispose()"
-            )
-            try:
-                res = subprocess.run(
-                    ["powershell", "-NoProfile", "-STA", "-Command", ps_script],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    timeout=300,
-                    creationflags=subprocess.CREATE_NO_WINDOW
-                )
-                out = (res.stdout or "").strip()
-                if out:
-                    selected_path = out.splitlines()[-1].strip()
-            except Exception as ps_err:
-                logger.warning(f"Lỗi mở Windows FolderBrowserDialog: {ps_err}")
-
-        if not selected_path:
-            # Fallback sang tkinter nếu không phải Windows hoặc chạy môi trường dev có tkinter
-            def _ask_tk():
-                nonlocal selected_path
-                try:
-                    import tkinter as tk
-                    from tkinter import filedialog
-                    root = tk.Tk()
-                    root.withdraw()
-                    root.attributes("-topmost", True)
-                    root.focus_force()
-                    path = filedialog.askdirectory(
-                        title="Chọn thư mục lưu trữ video ClipFlow",
-                        mustexist=False
-                    )
-                    root.destroy()
-                    if path:
-                        selected_path = path
-                except Exception:
-                    pass
-
-            if sys.platform != "win32":
-                t = threading.Thread(target=_ask_tk, daemon=True)
-                t.start()
-                t.join(timeout=300)
+        from backend.modules.folder_picker import pick_folder
+        initial_dir = req.initial_dir if req else None
+        selected_path = pick_folder(initial_dir=initial_dir)
     finally:
         _browse_folder_lock.release()
 
@@ -6089,10 +6327,13 @@ def api_deactivate_license():
     # Ngay lập tức tạm dừng mọi chiến dịch đang hoạt động để dừng quét & đăng tự động
     try:
         conn = get_connection()
-        cursor = conn.cursor()
-        cursor.execute("UPDATE campaigns SET is_active = 0 WHERE is_active = 1")
-        conn.commit()
-        conn.close()
+        try:
+            cursor = conn.cursor()
+            cursor.execute("UPDATE campaigns SET is_active = 0 WHERE is_active = 1")
+            conn.commit()
+            conn.close()
+        finally:
+            conn.close()
     except Exception as e:
         logger.warning(f"[LICENSE] Lỗi tạm dừng campaigns khi hủy bản quyền: {e}")
 
@@ -6341,13 +6582,23 @@ def on_startup():
     try:
         # 1. Restore environment settings from SQLite settings table
         conn = get_connection()
-        cursor = conn.cursor()
-        cursor.execute("SELECT key, value FROM settings")
-        db_settings = dict(cursor.fetchall())
-        conn.close()
+        try:
+            cursor = conn.cursor()
+            cursor.execute("SELECT key, value FROM settings")
+            db_settings = dict(cursor.fetchall())
+            conn.close()
+        finally:
+            conn.close()
+        import re as _re
         for k, v in db_settings.items():
-            if v and (k not in os.environ or not os.environ[k]):
-                os.environ[k] = v
+            if (
+                v
+                and isinstance(k, str)
+                and _re.match(r"^[A-Z][A-Z0-9_]{1,63}$", k)
+                and len(str(v)) <= 8192
+                and (k not in os.environ or not os.environ[k])
+            ):
+                os.environ[k] = str(v)
         yt_raw = db_settings.get("YOUTUBE_API_KEYS") or db_settings.get("YOUTUBE_API_KEY")
         if yt_raw is not None:
             yt_scanner.reload_keys(yt_raw)
@@ -6369,20 +6620,9 @@ def on_startup():
     except Exception as e:
         log_event("WARNING", f"Không thể tự khởi động Background Scheduler: {e}")
 
-    try:
-        # 3. Start WireGuard Proxies in background thread (Không làm nghẽn FastAPI HTTP startup)
-        from backend.modules.wireproxy_manager import wireproxy_manager
-        threading.Thread(target=wireproxy_manager.start_all, daemon=True, name="Wireproxy-Startup").start()
-    except Exception as wp_start_err:
-        log_event("WARNING", f"Không thể tự khởi động WireGuard Proxies: {wp_start_err}")
-
 @app.on_event("shutdown")
 def on_shutdown():
-    try:
-        from backend.modules.wireproxy_manager import wireproxy_manager
-        wireproxy_manager.stop_all()
-    except Exception:
-        pass
+    pass
 
 # --- Static Frontend & Media Mount ---
 # Chỉ mount các thư mục media video cụ thể (downloads, rendered), bảo vệ SQLite DB và file logs (OWASP A01 / Broken Access Control)

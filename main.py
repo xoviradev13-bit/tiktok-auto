@@ -121,24 +121,33 @@ def is_clipflow_alive(timeout: float = 2.5) -> bool:
 
 def prevent_windows_sleep():
     """
-    Ngăn chặn Windows đưa tiến trình vào trạng thái treo (App Suspension)
-    hoặc máy tính tự động rơi vào chế độ ngủ (Sleep/Standby) khi không có người dùng thao tác.
-    Đảm bảo bộ lập lịch Auto-Pilot và tác vụ quét video/đăng bài chạy xuyên suốt 24/7.
+    Giữ máy không Sleep/Standby trong lúc Auto-Pilot chạy.
+    Không dùng ES_AWAYMODE_REQUIRED: cờ đó tắt màn hình và khiến Windows trông như đã Suspend,
+    đôi khi driver GPU không thức dậy được (desktop đen, app đóng).
     """
     if sys.platform != "win32":
         return
     try:
         import ctypes
-        # ES_CONTINUOUS (0x80000000) | ES_SYSTEM_REQUIRED (0x00000001) | ES_AWAYMODE_REQUIRED (0x00000040)
         ES_CONTINUOUS = 0x80000000
         ES_SYSTEM_REQUIRED = 0x00000001
-        ES_AWAYMODE_REQUIRED = 0x00000040
-        flags = ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_AWAYMODE_REQUIRED
-        ret = ctypes.windll.kernel32.SetThreadExecutionState(flags)
-        if ret == 0:
-            # Fallback nếu AwayMode không khả dụng trên một số phiên bản Windows Desktop
-            ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)
-        logger.info("[POWER] Đã kích hoạt chế độ chống Windows Sleep & Idle App Suspension (24/7).")
+        flags = ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+
+        def _apply():
+            ctypes.windll.kernel32.SetThreadExecutionState(flags)
+
+        _apply()
+
+        def _keepalive():
+            while True:
+                time.sleep(30)
+                try:
+                    _apply()
+                except Exception:
+                    break
+
+        threading.Thread(target=_keepalive, name="PowerKeepAlive", daemon=True).start()
+        logger.info("[POWER] Đã bật chống Sleep (không Away Mode, màn hình không bị tắt bởi app).")
     except Exception as e:
         logger.warning(f"[POWER] Không thể thiết lập SetThreadExecutionState: {e}")
 
@@ -434,6 +443,8 @@ if __name__ == "__main__":
     # Chạy giao diện Desktop trên Main Thread (Bắt buộc cho Windows GUI)
     webview_started_ok = False
     if webview:
+        # Keep the shell window off the GPU that ffmpeg NVENC and antidetect browsers are using.
+        os.environ.setdefault("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "--disable-gpu")
         try:
             window_title = "ClipFlow & AI Video Engine"
             window = webview.create_window(
