@@ -86,6 +86,16 @@ def set_profile_busy(gpm_id: str, busy: bool = True):
         else:
             _busy_profiles.discard(gpm_id)
 
+def try_acquire_profile_busy(gpm_id: str) -> bool:
+    """Đặt cờ bận nguyên tử (atomic) cho profile; trả False nếu profile đang được worker khác sử dụng."""
+    if not gpm_id:
+        return False
+    with _busy_profiles_lock:
+        if gpm_id in _busy_profiles:
+            return False
+        _busy_profiles.add(gpm_id)
+        return True
+
 class TikTokTracker:
     def __init__(self):
         pass

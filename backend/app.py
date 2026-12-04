@@ -3482,6 +3482,11 @@ def update_campaign(campaign_id: int, req: CreateCampaignRequest, bg_tasks: Back
     finally:
         conn.close()
     log_campaign_event(campaign_id, "INFO", "system", f"Đã cập nhật chiến dịch: '{req.name}' ({len(ch_ids)} kênh -> {len(gpm_ids)} nick GPM)")
+    if not is_warmup_only or (updated_camp and updated_camp.get("is_active") == 0):
+        try:
+            scheduler.cancel_campaign_warmup(campaign_id)
+        except Exception:
+            pass
 
     if bg_tasks is not None and updated_camp and updated_camp.get("is_active") == 1 and updated_camp.get("auto_upload", 1) != 0 and not is_warmup_only:
         def _auto_fill_after_update(camp_dict: dict):
@@ -3873,6 +3878,10 @@ def distribute_campaign_backlog_endpoint(campaign_id: int):
 def stop_campaign(campaign_id: int):
     """Dừng khẩn cấp tiến trình chạy thử hoặc quét chiến dịch"""
     log_campaign_event(campaign_id, "WARNING", "control", "Người dùng đã gửi lệnh DỪNG thực thi chiến dịch.")
+    try:
+        scheduler.cancel_campaign_warmup(campaign_id)
+    except Exception:
+        pass
     terminated = False
     if sys.platform == "win32":
         try:
@@ -3902,6 +3911,11 @@ def toggle_campaign(campaign_id: int):
         conn.close()
     finally:
         conn.close()
+    if new_state == 0:
+        try:
+            scheduler.cancel_campaign_warmup(campaign_id)
+        except Exception:
+            pass
     log_campaign_event(campaign_id, "INFO", "system", f"Chuyển trạng thái chiến dịch '{row['name']}' sang: {'Bật' if new_state else 'Tắt'}")
     return {"status": "success", "is_active": new_state}
 
@@ -3939,6 +3953,10 @@ def delete_campaign(campaign_id: int):
         conn.close()
     finally:
         conn.close()
+    try:
+        scheduler.cancel_campaign_warmup(campaign_id)
+    except Exception:
+        pass
     log_event("INFO", f"Đã xóa chiến dịch ID {campaign_id} và hủy các task đang chờ liên quan.")
     return {"status": "success"}
 

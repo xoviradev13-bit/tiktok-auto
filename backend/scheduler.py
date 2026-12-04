@@ -82,6 +82,8 @@ class BackgroundScheduler:
         self.max_parallel_uploads = 1
         self._active_uploading_profiles = set()
         self._active_upload_lock = threading.Lock()
+        self._warmup_cancel_lock = threading.Lock()
+        self._warmup_cancel_events = {}
         self._upload_pool = concurrent.futures.ThreadPoolExecutor(max_workers=20, thread_name_prefix="UploadWorker")
         
         # Cấu hình đa luồng quét RSS an toàn mặc định (3 luồng để tránh YouTube bot detection trên cùng IP; tùy chỉnh tối đa 50)
@@ -455,6 +457,20 @@ class BackgroundScheduler:
             ev = self._stop_event
         if ev is not None:
             ev.set()
+        self.cancel_all_warmups()
+
+    def cancel_campaign_warmup(self, camp_id: int):
+        """Dừng ngay lập tức phiên Chỉ Lướt Nuôi Nick đang chạy cho chiến dịch `camp_id`."""
+        with self._warmup_cancel_lock:
+            ev = self._warmup_cancel_events.get(camp_id)
+            if ev is not None:
+                ev.set()
+
+    def cancel_all_warmups(self):
+        """Dừng toàn bộ các phiên Chỉ Lướt Nuôi Nick đang chạy."""
+        with self._warmup_cancel_lock:
+            for ev in self._warmup_cancel_events.values():
+                ev.set()
 
     def _upload_loop(self, generation: Optional[int] = None, stop_event: Optional[threading.Event] = None):
         """Vòng lặp xử lý hàng đợi Upload độc lập - KHÔNG BAO GIỜ bị nghẽn bởi render video"""
@@ -740,10 +756,11 @@ class BackgroundScheduler:
             log_event("WARNING", f"[WARM-UP SCHEDULER] Lỗi kiểm tra lịch nuôi nick: {ex}")
 
     def _run_campaign_warmup_session(self, camp_id: int, camp_name: str, gpm_db_ids: list, duration_minutes: float):
-        """Thực thi phiên lướt TikTok nuôi nick tuần tự hoặc song song an toàn cho từng profile"""
+        """Thực thi phiên lướt TikTok nuôi nick song song theo `max_parallel_uploads` cho từng profile"""
+        from concurrent.futures import ThreadPoolExecutor, as_completed
         from backend.modules.account_warmup import account_warmup
         from backend.modules.gpm_client import gpm_client
-        from backend.modules.tiktok_tracker import set_profile_busy
+        from backend.modules.tiktok_tracker import set_profile_busy, try_acquire_profile_busy
         from playwright.sync_api import sync_playwright
 
         conn = None
@@ -760,20 +777,63 @@ class BackgroundScheduler:
             if conn is not None:
                 conn.close()
 
-        for p in profiles:
-            gid = p.get("gpm_id")
-            p_name = p.get("name") or gid
-            if not gid:
-                continue
+        valid_profiles = [p for p in profiles if p.get("gpm_id")]
+        if not valid_profiles:
+            return
 
-            set_profile_busy(gid, True)
+        max_workers = max(1, min(20, int(getattr(self, "max_parallel_uploads", 1) or 1)))
+        effective_workers = min(max_workers, len(valid_profiles))
+        log_event("INFO", f"🌱 [WARM-UP ONLY] Chiến dịch '{camp_name}': Chạy {len(valid_profiles)} profiles với {effective_workers} luồng song song (max_parallel_uploads={max_workers}).")
+
+        try:
+            gpm_client.ensure_gpm_running()
+        except Exception as e_gpm:
+            log_event("WARNING", f"[WARM-UP ONLY] Lỗi đảm bảo GPMLogin đang chạy: {e_gpm}")
+
+        stop_ev = getattr(self, "_stop_event", None)
+        camp_stop_ev = threading.Event()
+        cancel_lock = getattr(self, "_warmup_cancel_lock", None)
+        cancel_map = getattr(self, "_warmup_cancel_events", None)
+        if cancel_lock is not None and cancel_map is not None:
+            with cancel_lock:
+                prev_ev = cancel_map.get(camp_id)
+                if prev_ev is not None:
+                    prev_ev.set()
+                cancel_map[camp_id] = camp_stop_ev
+
+        def _is_cancelled() -> bool:
+            return (
+                not getattr(self, "is_running", True)
+                or (stop_ev is not None and stop_ev.is_set())
+                or camp_stop_ev.is_set()
+            )
+
+        def _warmup_one(p: dict, stagger_idx: int) -> dict:
+            gid = p["gpm_id"]
+            p_name = p.get("name") or gid
+            if _is_cancelled():
+                return {"gpm_id": gid, "status": "stopped"}
+
+            if not try_acquire_profile_busy(gid):
+                log_event("INFO", f"⏳ [WARM-UP ONLY] Bỏ qua profile '{p_name}' ({gid}) vì đang bận ở tác vụ khác.")
+                return {"gpm_id": gid, "status": "busy"}
+
+            if stagger_idx > 0 and effective_workers > 1:
+                camp_stop_ev.wait(timeout=min(2.0, stagger_idx * 0.4))
+
+            browser = None
             try:
-                log_event("INFO", f"🔥 [WARM-UP ONLY] Chiến dịch '{camp_name}': Đang khởi động profile '{p_name}' ({gid}) để lướt TikTok {duration_minutes:.0f} phút...")
-                gpm_client.ensure_gpm_running()
+                if _is_cancelled():
+                    return {"gpm_id": gid, "status": "stopped"}
+
+                log_event("INFO", f"🔥 [WARM-UP ONLY] Chiến dịch '{camp_name}': Đang khởi động profile '{p_name}' ({gid}) để lướt TikTok {duration_minutes:.1f} phút...")
                 remote_addr = gpm_client.start_profile(gid)
                 if not remote_addr:
                     log_event("WARNING", f"[WARM-UP ONLY] Không thể khởi động profile '{p_name}' ({gid})")
-                    continue
+                    return {"gpm_id": gid, "status": "start_failed"}
+
+                if _is_cancelled():
+                    return {"gpm_id": gid, "status": "stopped"}
 
                 from backend.modules.browser_adapters import connect_over_cdp_resilient
                 with sync_playwright() as pw:
@@ -788,11 +848,17 @@ class BackgroundScheduler:
                     context = contexts[0] if contexts else browser.new_context()
                     page = context.pages[0] if context.pages else context.new_page()
 
-                    res = account_warmup.run_feed_warmup(page, duration_minutes=duration_minutes, gpm_profile_id=gid)
+                    res = account_warmup.run_feed_warmup(
+                        page,
+                        duration_minutes=duration_minutes,
+                        gpm_profile_id=gid,
+                        stop_signal=camp_stop_ev,
+                    )
                     try:
                         browser.close()
                     except Exception:
                         pass
+                    browser = None
 
                 # Ghi lịch sử chiến dịch
                 conn2 = None
@@ -812,15 +878,48 @@ class BackgroundScheduler:
                     if conn2 is not None:
                         conn2.close()
 
+                return {"gpm_id": gid, "status": "ok", "res": res}
             except Exception as e:
                 log_event("WARNING", f"[WARM-UP ONLY] Lỗi khi warm-up profile '{p_name}': {e}")
+                return {"gpm_id": gid, "status": "error", "error": str(e)}
             finally:
+                if browser is not None:
+                    try:
+                        browser.close()
+                    except Exception:
+                        pass
                 try:
                     gpm_client.stop_profile(gid)
                 except Exception:
                     pass
                 set_profile_busy(gid, False)
-                time.sleep(5)
+
+        results = []
+        try:
+            if effective_workers <= 1:
+                for idx, p in enumerate(valid_profiles):
+                    if _is_cancelled():
+                        break
+                    results.append(_warmup_one(p, 0))
+                    if idx < len(valid_profiles) - 1:
+                        camp_stop_ev.wait(timeout=2.0)
+            else:
+                with ThreadPoolExecutor(max_workers=effective_workers, thread_name_prefix=f"WarmupPool_{camp_id}") as pool:
+                    futures = [pool.submit(_warmup_one, p, idx % effective_workers) for idx, p in enumerate(valid_profiles)]
+                    for fut in as_completed(futures):
+                        try:
+                            results.append(fut.result())
+                        except Exception as e_fut:
+                            log_event("WARNING", f"[WARM-UP ONLY] Ngoại lệ luồng warm-up chiến dịch #{camp_id}: {e_fut}")
+        finally:
+            if cancel_lock is not None and cancel_map is not None:
+                with cancel_lock:
+                    if cancel_map.get(camp_id) is camp_stop_ev:
+                        cancel_map.pop(camp_id, None)
+
+        ok_cnt = sum(1 for r in results if r.get("status") == "ok")
+        log_event("INFO", f"✅ [WARM-UP ONLY] Chiến dịch '{camp_name}': Hoàn tất {ok_cnt}/{len(valid_profiles)} profiles ({effective_workers} luồng).")
+        return results
 
     def _check_and_trigger_follower_scan(self, now: float):
         """Kiểm tra thời gian và kích hoạt quét follower tự động theo cấu hình"""

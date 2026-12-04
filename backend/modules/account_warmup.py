@@ -251,8 +251,15 @@ class AccountWarmupManager:
             elapsed = 0.0
             step = 3.0
             while elapsed < watch_time:
-                time.sleep(min(step, watch_time - elapsed))
+                wait_dur = min(step, watch_time - elapsed)
+                if stop_signal is not None:
+                    if stop_signal.wait(timeout=wait_dur):
+                        break
+                else:
+                    time.sleep(wait_dur)
                 elapsed += step
+                if stop_signal and stop_signal.is_set():
+                    break
                 # Rê chuột ngẫu nhiên nhẹ nhàng
                 if random.random() < 0.35:
                     try:
@@ -263,6 +270,9 @@ class AccountWarmupManager:
                         pass
 
             videos_watched += 1
+            if stop_signal and stop_signal.is_set():
+                log_event("INFO", f"[WARM-UP FEED] Nhận tín hiệu dừng sớm sau {videos_watched} video.")
+                break
 
             # Passive watch-only warmup: skip programmatic like/comment clicks to avoid triggering TikTok slider captchas.
             # Kiểm tra và đóng popup nếu xuất hiện giữa chừng
@@ -351,7 +361,39 @@ class AccountWarmupManager:
         }
 
     def _dismiss_initial_overlays(self, page):
-        """Đóng các thông báo pop-up của TikTok (Passkey, Đăng nhập, Thông báo, Cookies)"""
+        """Đóng các thông báo pop-up của TikTok (Passkey, Đăng nhập, Choose how ads are shown, Cookies)"""
+        # 0. Modal "Choose how ads are shown" (Personalized ads / Generic ads -> Select)
+        try:
+            ads_modal = page.locator('.webapp-pa-prompt, div[role="dialog"]:has-text("Choose how ads are shown")').first
+            if ads_modal.is_visible(timeout=500):
+                select_btn = ads_modal.locator(
+                    '.webapp-pa-prompt_container__ga_button, '
+                    '.webapp-pa-prompt_container__pa_button, '
+                    'button:has-text("Select"), '
+                    'div:text-is("Select"), '
+                    'div:text-is("Chọn")'
+                ).first
+                if select_btn.is_visible(timeout=500):
+                    log_event("INFO", "Phát hiện modal 'Choose how ads are shown' -> Đang bấm Select (Generic ads) để tiếp tục.")
+                    select_btn.click(force=True)
+                    time.sleep(0.6)
+        except Exception:
+            pass
+
+        # 0b. Cookie consent banner (nếu có)
+        try:
+            cookie_btn = page.locator(
+                'tiktok-cookie-banner button:has-text("Decline optional cookies"), '
+                'tiktok-cookie-banner button:has-text("Accept all"), '
+                'tiktok-cookie-banner button:has-text("Từ chối"), '
+                'tiktok-cookie-banner button:has-text("Chấp nhận tất cả")'
+            ).first
+            if cookie_btn.is_visible(timeout=400):
+                cookie_btn.click(force=True)
+                time.sleep(0.4)
+        except Exception:
+            pass
+
         # 1. Popup "Tạo passkey để đăng nhập dễ dàng hơn" / "Create a passkey"
         try:
             passkey_btn = page.locator(

@@ -163,6 +163,7 @@ class GPMClient:
         self.last_discovery_attempt: float = 0.0
         self._active_profile_ports: Dict[str, str] = {}
         self._ports_lock = threading.Lock()
+        self._start_lock = threading.Lock()
 
     def _remember_profile_port(self, profile_id: str, remote_addr: Optional[str]) -> None:
         if not profile_id or not remote_addr:
@@ -632,8 +633,22 @@ class GPMClient:
                 if target_url:
                     url += f"&url={urllib.parse.quote(target_url)}"
 
-            resp = requests.get(url, timeout=30)
-            if resp.status_code == 200:
+            with self._start_lock:
+                resp = None
+                for _api_try in range(2):
+                    resp = requests.get(url, timeout=30)
+                    if resp.status_code == 200:
+                        try:
+                            _probe = resp.json()
+                            if _probe.get("success") and isinstance(_probe.get("data"), str):
+                                # GPMLoginGlobal v5 đôi khi trả fallback "GPMLogin Global API" khi quá tải request đồng thời
+                                time.sleep(1.0)
+                                continue
+                        except Exception:
+                            pass
+                    break
+                time.sleep(0.35)
+            if resp is not None and resp.status_code == 200:
                 json_data = resp.json()
                 if json_data.get("success") is False:
                     msg = str(json_data.get("message", ""))
