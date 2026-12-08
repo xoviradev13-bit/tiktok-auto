@@ -594,23 +594,6 @@ class TikTokUploader:
                     except Exception as _cdp_e:
                         logger.debug(f"CDP setWindowBounds non-critical: {_cdp_e}")
 
-                    # Tự động đồng bộ Proton VPN Extension theo quốc gia đã gán cho profile
-                    try:
-                        from backend.database import get_connection
-                        conn_c = get_connection()
-                        try:
-                            cur_c = conn_c.cursor()
-                            cur_c.execute("SELECT country FROM gpm_profiles WHERE gpm_id = ?", (gpm_profile_id,))
-                            row_c = cur_c.fetchone()
-                        finally:
-                            conn_c.close()
-                        if row_c and row_c["country"] and row_c["country"] != "NONE":
-                            from backend.modules.proton_vpn_controller import proton_vpn_controller
-                            log_event("INFO", f"Đang tự động kết nối Proton VPN sang {row_c['country']} cho profile {gpm_profile_id}...")
-                            proton_vpn_controller.switch_country_in_extension(context, row_c["country"])
-                    except Exception as vpn_e:
-                        logger.warning(f"Không thể tự động đổi Proton VPN trước upload: {vpn_e}")
-
                     # Tự động tìm tab đã mở sẵn TikTok Studio nếu profile đã mở sẵn từ trước
                     page = None
                     for pg in context.pages:
@@ -926,7 +909,12 @@ class TikTokUploader:
                         log_event("INFO", "Đang chờ tiến trình tải video lên TikTok hoàn tất...")
                         post_ready = False
                         captcha_blocked = None
-                        for w in range(120):
+                        try:
+                            _mb_for_post = os.path.getsize(video_path) / (1024 * 1024)
+                        except Exception:
+                            _mb_for_post = 20
+                        post_ready_timeout_s = max(180, min(420, int(120 + _mb_for_post * 4)))
+                        for w in range(post_ready_timeout_s):
                             if self._cancel_requested:
                                 return {"success": False, "cancelled": True, "message": "Đã dừng đăng video theo yêu cầu."}
                             if w % 5 == 0:
@@ -953,10 +941,14 @@ class TikTokUploader:
                         if captcha_blocked:
                             result = captcha_blocked
                         elif not post_ready:
-                            log_event("WARNING", "Hết thời gian chờ nhưng nút Đăng có thể vẫn đang xử lý, cố gắng click...")
+                            log_event("WARNING", f"Hết thời gian chờ ({post_ready_timeout_s}s) nhưng nút Đăng vẫn chưa sẵn sàng — hủy để thử lại, không đánh dấu đã đăng.")
+                            result = {
+                                "success": False,
+                                "message": f"Nút Đăng vẫn bị khóa sau {post_ready_timeout_s}s (video chưa tải lên xong trên TikTok Studio)",
+                            }
 
                         try:
-                            if captcha_blocked:
+                            if captcha_blocked or not post_ready:
                                 pass
                             elif post_btn.count() > 0:
                                 post_btn.scroll_into_view_if_needed(timeout=3000)
@@ -1014,19 +1006,59 @@ class TikTokUploader:
                                             "message": "TikTok yêu cầu giải Captcha xác minh",
                                         }
                                     else:
-                                        # Chờ điều hướng hoặc thông báo đăng thành công
-                                        time.sleep(5)
-                                        blocked = _fail_if_captcha(page, gpm_profile_id)
-                                        if blocked:
-                                            result = blocked
-                                        else:
+                                        # Chờ điều hướng hoặc xác nhận đăng thành công thực sự (tối đa 20s)
+                                        confirmed_posted = False
+                                        for _conf_i in range(20):
+                                            time.sleep(1)
+                                            blocked = _fail_if_captcha(page, gpm_profile_id)
+                                            if blocked:
+                                                result = blocked
+                                                break
+                                            try:
+                                                btn_post_now2 = _find_post_now_confirm_button(page)
+                                                if btn_post_now2 is not None:
+                                                    log_event("INFO", "🎯 Phát hiện popup 'Tiếp tục đăng?' -> Đang tự động bấm xác nhận đăng ngay")
+                                                    try:
+                                                        btn_post_now2.evaluate("el => el.click()")
+                                                    except Exception:
+                                                        btn_post_now2.click()
+                                                    time.sleep(2)
+                                                    continue
+                                            except Exception:
+                                                pass
                                             cur_u = page.url.lower()
-                                            if "tiktokstudio/content" in cur_u or "creator-center/content" in cur_u or not post_btn.is_visible():
-                                                log_event("INFO", f"✅ Đã đăng video thành công lên TikTok Studio - Profile {gpm_profile_id}")
-                                                result = {"success": True, "message": "Video đã được đăng lên TikTok thành công"}
-                                            else:
-                                                log_event("INFO", f"✅ Đã gửi lệnh đăng video - Profile {gpm_profile_id}")
-                                                result = {"success": True, "message": "Video đã được đăng lên TikTok thành công"}
+                                            if "tiktokstudio/content" in cur_u or "creator-center/content" in cur_u or "tiktokstudio/manage" in cur_u:
+                                                confirmed_posted = True
+                                                break
+                                            try:
+                                                if not post_btn.is_visible():
+                                                    confirmed_posted = True
+                                                    break
+                                            except Exception:
+                                                confirmed_posted = True
+                                                break
+                                            try:
+                                                success_toast = page.locator(
+                                                    'text="Your video is being uploaded", text="Video has been uploaded", '
+                                                    'text="Manage your posts", text="Đã đăng video"'
+                                                ).first
+                                                if success_toast.count() > 0 and success_toast.is_visible():
+                                                    confirmed_posted = True
+                                                    break
+                                            except Exception:
+                                                pass
+
+                                        if result.get("error_type") == "ACCOUNT_CHECKPOINT":
+                                            pass
+                                        elif confirmed_posted:
+                                            log_event("INFO", f"✅ Đã đăng video thành công lên TikTok Studio - Profile {gpm_profile_id}")
+                                            result = {"success": True, "message": "Video đã được đăng lên TikTok thành công"}
+                                        else:
+                                            log_event("WARNING", f"⚠️ Đã bấm Đăng nhưng TikTok Studio vẫn ở trang upload và chưa xác nhận đăng xong - Profile {gpm_profile_id}")
+                                            result = {
+                                                "success": False,
+                                                "message": "Không xác nhận được trạng thái đã đăng trên TikTok Studio (trang vẫn ở màn hình upload)",
+                                            }
 
                                     # Tự động cập nhật chỉ số (Username & Followers) ngay trong phiên làm việc
                                     if result.get("success"):

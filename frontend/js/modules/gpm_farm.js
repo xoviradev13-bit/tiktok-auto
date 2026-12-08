@@ -114,7 +114,7 @@ async function loadGpmProfiles(options = {}) {
     if (tbody && (!cachedGpmProfiles || cachedGpmProfiles.length === 0)) {
         tbody.innerHTML = `
             <tr>
-                <td colspan="14" class="text-center py-5 text-muted" style="vertical-align: middle;">
+                <td colspan="15" class="text-center py-5 text-muted" style="vertical-align: middle;">
                     <div style="display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 35px 0;">
                         <i class="fa-solid fa-spinner fa-spin text-cyan" style="font-size: 28px;"></i>
                         <span style="font-size: 14px; font-weight: 600; color: #fff;">Đang nạp danh sách tài khoản GPMLogin...</span>
@@ -244,7 +244,7 @@ function handleGpmHeaderSort(field) {
         gpmSortDirection = gpmSortDirection === 'asc' ? 'desc' : 'asc';
     } else {
         gpmSortField = effField;
-        gpmSortDirection = (effField === 'followers_count' || effField === 'total_views' || effField === 'eligible_10k') ? 'desc' : 'asc';
+        gpmSortDirection = (effField === 'followers_count' || effField === 'total_views' || effField === 'total_videos' || effField === 'eligible_10k') ? 'desc' : 'asc';
     }
     const select = document.getElementById('sortGpmField');
     if (select) select.value = gpmSortField;
@@ -430,6 +430,10 @@ async function exportGpmProfilesCsv() {
             res = getProfileGroupName(a).localeCompare(getProfileGroupName(b), 'vi', { numeric: true, sensitivity: 'base' });
         } else if (gpmSortField === 'total_views') {
             res = (a.total_views || 0) - (b.total_views || 0);
+        } else if (gpmSortField === 'total_videos') {
+            const va = Number(a.total_videos ?? a.tiktok_video_count ?? a.total_posts ?? 0) || 0;
+            const vb = Number(b.total_videos ?? b.tiktok_video_count ?? b.total_posts ?? 0) || 0;
+            res = va - vb;
         } else if (gpmSortField === 'campaign_name' || gpmSortField === 'campaign') {
             res = (a.campaign_name || '').localeCompare(b.campaign_name || '', 'vi', { numeric: true, sensitivity: 'base' });
         } else if (gpmSortField === 'tiktok_username') {
@@ -641,6 +645,10 @@ function renderGpmProfilesTable() {
             res = getProfileGroupName(a).localeCompare(getProfileGroupName(b), 'vi', { numeric: true, sensitivity: 'base' });
         } else if (gpmSortField === 'total_views') {
             res = (a.total_views || 0) - (b.total_views || 0);
+        } else if (gpmSortField === 'total_videos') {
+            const va = Number(a.total_videos ?? a.tiktok_video_count ?? a.total_posts ?? 0) || 0;
+            const vb = Number(b.total_videos ?? b.tiktok_video_count ?? b.total_posts ?? 0) || 0;
+            res = va - vb;
         } else if (gpmSortField === 'campaign_name' || gpmSortField === 'campaign') {
             res = (a.campaign_name || '').localeCompare(b.campaign_name || '', 'vi', { numeric: true, sensitivity: 'base' });
         } else if (gpmSortField === 'tiktok_username') {
@@ -695,7 +703,7 @@ function renderGpmProfilesTable() {
     }
 
     // Cập nhật icon sort trên header
-    ['name', 'group_name', 'tiktok_username', 'raw_proxy', 'country', 'followers_count', 'total_views', 'campaign', 'eligible_10k', 'creator_program', 'flop_status', 'last_checked'].forEach(f => {
+    ['name', 'group_name', 'tiktok_username', 'raw_proxy', 'country', 'followers_count', 'total_views', 'total_videos', 'campaign', 'eligible_10k', 'creator_program', 'flop_status', 'last_checked'].forEach(f => {
         const th = document.getElementById(`th-gpm-${f}`);
         if (!th) return;
         const icon = th.querySelector('.sort-icon');
@@ -755,7 +763,7 @@ function renderGpmProfilesTable() {
     }
 
     if (pagedList.length === 0) {
-        tbody.innerHTML = `<tr><td colspan="14" class="text-center py-4 text-muted"><i class="fa-solid fa-folder-open" style="font-size: 24px; opacity: 0.3; display: block; margin-bottom: 8px;"></i>Không tìm thấy profile nào phù hợp với bộ lọc.</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="15" class="text-center py-4 text-muted"><i class="fa-solid fa-folder-open" style="font-size: 24px; opacity: 0.3; display: block; margin-bottom: 8px;"></i>Không tìm thấy profile nào phù hợp với bộ lọc.</td></tr>`;
     } else {
         tbody.innerHTML = pagedList.map(p => {
             const plat = (p.platform || 'tiktok').toLowerCase();
@@ -1029,6 +1037,16 @@ function renderGpmProfilesTable() {
                     <span style="font-size:10.5px; color:var(--text-muted); margin-left:1px;">views</span>
                 </div>`;
 
+            const totVideos = Number(p.total_videos ?? p.tiktok_video_count ?? p.total_posts ?? 0) || 0;
+            const videosTooltip = `🎬 Tổng số video đã đăng trên tài khoản: ${totVideos.toLocaleString('vi-VN')} videos`;
+            const videosDisplay = `
+                <div class="has-tooltip tooltip-top" data-tooltip="${escapeHtml(videosTooltip)}" style="display:inline-flex; align-items:baseline; gap:2px;">
+                    <strong style="font-size:13.5px; color:#c084fc;">
+                        <i class="fa-solid fa-film" style="font-size:10.5px; opacity:0.85; margin-right:3px;"></i>${totVideos.toLocaleString('vi-VN')}
+                    </strong>
+                    <span style="font-size:10.5px; color:var(--text-muted); margin-left:1px;">videos</span>
+                </div>`;
+
             const cNames = p.campaign_names && p.campaign_names.length > 0 ? p.campaign_names : (p.campaign_name ? [p.campaign_name] : []);
             const campaignDisplay = cNames.length > 0
                 ? `<div style="display:flex; flex-direction:column; gap:2px; max-width:140px;">
@@ -1138,6 +1156,7 @@ function renderGpmProfilesTable() {
                 </td>
                 <td>${followersDisplay}</td>
                 <td>${viewsDisplay}</td>
+                <td>${videosDisplay}</td>
                 <td>${campaignDisplay}</td>
                 <td>
                     ${(() => {

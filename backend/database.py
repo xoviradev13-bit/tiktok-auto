@@ -1,10 +1,15 @@
 import sqlite3
 import json
+import os
 import queue
+import shutil
+import sys
 import threading
 import atexit
 import time
 import random
+import logging
+from pathlib import Path
 from contextlib import contextmanager
 from datetime import datetime
 from typing import Dict, Any, List, Optional
@@ -13,6 +18,54 @@ from backend.config import DB_PATH
 _log_queue = queue.Queue(maxsize=20000)
 _log_worker_started = False
 _log_worker_lock = threading.Lock()
+_db_write_lock = threading.RLock()
+_db_write_meta_lock = threading.Lock()
+_db_write_holder: Dict[str, Any] = {
+    "thread": None,
+    "since": 0.0,
+    "sql": "",
+    "caller": "",
+}
+
+
+def get_write_lock_holder() -> Dict[str, Any]:
+    """Trả về thông tin luồng đang giữ _db_write_lock (phục vụ chẩn đoán treo DB)."""
+    with _db_write_meta_lock:
+        info = dict(_db_write_holder)
+    if info["since"]:
+        info["held_seconds"] = round(max(0.0, time.monotonic() - info["since"]), 2)
+    else:
+        info["held_seconds"] = 0.0
+    return info
+
+
+def _capture_db_caller() -> str:
+    """Lấy nhanh tên file:dòng bên ngoài database.py đã mở giao dịch ghi."""
+    try:
+        frame = sys._getframe(2)
+        while frame is not None:
+            fname = frame.f_code.co_filename
+            if not fname.endswith("database.py"):
+                short = fname.replace("\\", "/").split("/")[-1]
+                return f"{short}:{frame.f_lineno}:{frame.f_code.co_name}"
+            frame = frame.f_back
+    except Exception:
+        pass
+    return ""
+
+
+def _is_write_sql(sql: str) -> bool:
+    """Nhận diện câu lệnh SQL ghi/thay đổi dữ liệu để xếp hàng ghi tuần tự an toàn."""
+    if not sql:
+        return False
+    s = sql.lstrip().upper()
+    if s.startswith(("INSERT", "UPDATE", "DELETE", "REPLACE", "CREATE", "DROP", "ALTER")):
+        return True
+    if s.startswith("BEGIN IMMEDIATE") or s.startswith("BEGIN EXCLUSIVE"):
+        return True
+    if s.startswith("PRAGMA") and "WAL_CHECKPOINT" in s:
+        return True
+    return False
 
 
 def _is_sqlite_locked_error(exc: Exception) -> bool:
@@ -31,6 +84,16 @@ def _run_with_lock_retry(fn, *, max_attempts: int = 6, base_delay: float = 0.04,
             return fn()
         except sqlite3.OperationalError as exc:
             if not _is_sqlite_locked_error(exc) or attempt >= (max_attempts - 1):
+                if _is_sqlite_locked_error(exc):
+                    try:
+                        holder = get_write_lock_holder()
+                        logging.getLogger("clipflow.system").warning(
+                            f"[DB LOCK WATCHDOG] {threading.current_thread().name} hit '{exc}' | "
+                            f"current_holder={holder.get('thread')} held={holder.get('held_seconds')}s "
+                            f"caller={holder.get('caller')} sql={holder.get('sql')}"
+                        )
+                    except Exception:
+                        pass
                 raise
             last_exc = exc
             delay = min(max_delay, base_delay * (1.55 ** attempt)) * (0.7 + 0.6 * random.random())
@@ -44,38 +107,107 @@ class _ResilientCursor(sqlite3.Cursor):
     """Cursor SQLite tự động thử lại khi gặp SQLITE_BUSY / database is locked"""
 
     def execute(self, sql, parameters=()):
+        if _is_write_sql(sql) and hasattr(self.connection, "_acquire_write_lock"):
+            self.connection._acquire_write_lock(sql)
         if parameters is None or parameters == ():
             return _run_with_lock_retry(lambda: super(_ResilientCursor, self).execute(sql))
         return _run_with_lock_retry(lambda: super(_ResilientCursor, self).execute(sql, parameters))
 
     def executemany(self, sql, seq_of_parameters):
+        if _is_write_sql(sql) and hasattr(self.connection, "_acquire_write_lock"):
+            self.connection._acquire_write_lock(sql)
         params_list = list(seq_of_parameters)
         return _run_with_lock_retry(lambda: super(_ResilientCursor, self).executemany(sql, params_list))
 
     def executescript(self, sql_script):
+        if hasattr(self.connection, "_acquire_write_lock"):
+            self.connection._acquire_write_lock(sql_script)
         return _run_with_lock_retry(lambda: super(_ResilientCursor, self).executescript(sql_script))
 
 
 class _ResilientConnection(sqlite3.Connection):
-    """Connection SQLite WAL với IMMEDIATE write locking & auto-retry khi đa luồng tranh chấp"""
+    """Connection SQLite WAL với write-queue lock công bằng & auto-retry khi đa luồng tranh chấp"""
+
+    def _acquire_write_lock(self, sql: str = "") -> None:
+        if not getattr(self, "_holds_write_lock", False):
+            acquired = _db_write_lock.acquire(timeout=10.0)
+            if not acquired:
+                try:
+                    holder = get_write_lock_holder()
+                    logging.getLogger("clipflow.system").warning(
+                        f"[DB LOCK WATCHDOG] {threading.current_thread().name} waited >10s for _db_write_lock | "
+                        f"holder={holder.get('thread')} held={holder.get('held_seconds')}s "
+                        f"caller={holder.get('caller')} sql={holder.get('sql')}"
+                    )
+                except Exception:
+                    pass
+                _db_write_lock.acquire()
+            self._holds_write_lock = True
+            sql_preview = " ".join(str(sql or "").split())[:120]
+            caller = _capture_db_caller()
+            with _db_write_meta_lock:
+                _db_write_holder["thread"] = threading.current_thread().name
+                _db_write_holder["since"] = time.monotonic()
+                _db_write_holder["sql"] = sql_preview
+                _db_write_holder["caller"] = caller
+
+    def _release_write_lock(self) -> None:
+        if getattr(self, "_holds_write_lock", False):
+            self._holds_write_lock = False
+            with _db_write_meta_lock:
+                since = _db_write_holder.get("since") or 0.0
+                held = (time.monotonic() - since) if since else 0.0
+                holder_thread = _db_write_holder.get("thread")
+                holder_caller = _db_write_holder.get("caller")
+                holder_sql = _db_write_holder.get("sql")
+                _db_write_holder["thread"] = None
+                _db_write_holder["since"] = 0.0
+                _db_write_holder["sql"] = ""
+                _db_write_holder["caller"] = ""
+            if held >= 10.0:
+                try:
+                    logging.getLogger("clipflow.system").warning(
+                        f"[DB LOCK WATCHDOG] {holder_thread} held _db_write_lock for {held:.1f}s | "
+                        f"caller={holder_caller} sql={holder_sql}"
+                    )
+                except Exception:
+                    pass
+            try:
+                _db_write_lock.release()
+            except RuntimeError:
+                pass
 
     def cursor(self, factory=None):
         return super().cursor(factory or _ResilientCursor)
 
     def execute(self, sql, parameters=()):
+        if _is_write_sql(sql):
+            self._acquire_write_lock(sql)
         if parameters is None or parameters == ():
             return _run_with_lock_retry(lambda: super(_ResilientConnection, self).execute(sql))
         return _run_with_lock_retry(lambda: super(_ResilientConnection, self).execute(sql, parameters))
 
     def executemany(self, sql, seq_of_parameters):
+        if _is_write_sql(sql):
+            self._acquire_write_lock(sql)
         params_list = list(seq_of_parameters)
         return _run_with_lock_retry(lambda: super(_ResilientConnection, self).executemany(sql, params_list))
 
     def executescript(self, sql_script):
+        self._acquire_write_lock(sql_script)
         return _run_with_lock_retry(lambda: super(_ResilientConnection, self).executescript(sql_script))
 
     def commit(self):
-        return _run_with_lock_retry(lambda: super(_ResilientConnection, self).commit())
+        try:
+            return _run_with_lock_retry(lambda: super(_ResilientConnection, self).commit())
+        finally:
+            self._release_write_lock()
+
+    def rollback(self):
+        try:
+            return super(_ResilientConnection, self).rollback()
+        finally:
+            self._release_write_lock()
 
     def close(self):
         try:
@@ -83,6 +215,8 @@ class _ResilientConnection(sqlite3.Connection):
                 super(_ResilientConnection, self).rollback()
         except Exception:
             pass
+        finally:
+            self._release_write_lock()
         try:
             return super(_ResilientConnection, self).close()
         except Exception:
@@ -227,7 +361,7 @@ def get_connection():
     def _open():
         conn = sqlite3.connect(
             DB_PATH,
-            timeout=15.0,
+            timeout=30.0,
             isolation_level="DEFERRED",
             factory=_ResilientConnection,
         )
@@ -235,9 +369,9 @@ def get_connection():
             conn.row_factory = sqlite3.Row
             # Reads must not take a RESERVED lock. IMMEDIATE made every SELECT
             # block writers (and every other request) for the whole busy_timeout.
-            # Keep busy_timeout aligned with connect timeout (15s) so concurrent
-            # workers queue cleanly rather than failing at 4s under burst load.
-            conn.execute("PRAGMA busy_timeout = 15000")
+            # Keep busy_timeout aligned with connect timeout (30s) so concurrent
+            # workers queue cleanly rather than failing under heavy disk burst load.
+            conn.execute("PRAGMA busy_timeout = 30000")
             try:
                 conn.execute("PRAGMA wal_autocheckpoint = 1000")
                 conn.execute("PRAGMA synchronous = NORMAL")
@@ -276,12 +410,155 @@ def checkpoint_wal():
             except Exception:
                 pass
 
+def _get_backup_dir() -> Path:
+    return Path(DB_PATH).resolve().parent / "backups"
+
+
+def verify_db_integrity(db_path: Optional[Any] = None) -> bool:
+    """Kiểm tra nhanh tính toàn vẹn của file SQLite bằng PRAGMA quick_check(1)."""
+    target = Path(db_path) if db_path is not None else Path(DB_PATH)
+    if not target.exists() or target.stat().st_size == 0:
+        return False
+    conn = None
+    try:
+        conn = sqlite3.connect(str(target), timeout=5.0, isolation_level=None)
+        conn.execute("PRAGMA busy_timeout = 3000")
+        row = conn.execute("PRAGMA quick_check(1)").fetchone()
+        return bool(row and str(row[0]).lower() == "ok")
+    except Exception:
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def backup_database(max_keep: int = 5) -> Optional[str]:
+    """Sao lưu nóng SQLite sang thư mục backups/ bằng sqlite3.Connection.backup() mà không khóa DB."""
+    db_file = Path(DB_PATH)
+    if not db_file.exists() or db_file.stat().st_size == 0:
+        return None
+    if not verify_db_integrity(db_file):
+        logging.getLogger("clipflow.system").warning(
+            "[DB BACKUP] Bỏ qua sao lưu vì database chính không vượt qua PRAGMA quick_check."
+        )
+        return None
+
+    backup_dir = _get_backup_dir()
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    tmp_path = backup_dir / f".tmp_backup_{ts}.db"
+    final_path = backup_dir / f"clipflow_backup_{ts}.db"
+
+    src = None
+    dst = None
+    try:
+        src = sqlite3.connect(str(db_file), timeout=15.0)
+        dst = sqlite3.connect(str(tmp_path), timeout=15.0)
+        src.backup(dst, pages=500, sleep=0.05)
+        dst.close()
+        dst = None
+        src.close()
+        src = None
+        os.replace(str(tmp_path), str(final_path))
+
+        # Xoá bớt backup cũ, chỉ giữ max_keep bản mới nhất
+        backups = sorted(
+            backup_dir.glob("clipflow_backup_*.db"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for old_b in backups[max(1, int(max_keep)):]:
+            try:
+                old_b.unlink()
+            except Exception:
+                pass
+        return str(final_path)
+    except Exception as exc:
+        logging.getLogger("clipflow.system").warning(f"[DB BACKUP] Lỗi khi sao lưu database: {exc}")
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except Exception:
+            pass
+        return None
+    finally:
+        for c in (dst, src):
+            if c is not None:
+                try:
+                    c.close()
+                except Exception:
+                    pass
+
+
+def _has_recent_backup(min_age_seconds: float = 3600.0) -> bool:
+    backup_dir = _get_backup_dir()
+    if not backup_dir.exists():
+        return False
+    backups = sorted(
+        backup_dir.glob("clipflow_backup_*.db"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    if not backups:
+        return False
+    return (time.time() - backups[0].stat().st_mtime) < min_age_seconds
+
+
+def recover_corrupted_db_if_needed() -> bool:
+    """Nếu DB bị corrupt khi khởi động, cách ly file lỗi và tự khôi phục từ bản backup sạch gần nhất."""
+    db_file = Path(DB_PATH)
+    if not db_file.exists() or db_file.stat().st_size == 0:
+        return False
+    if verify_db_integrity(db_file):
+        return False
+
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    sys_log = logging.getLogger("clipflow.system")
+    for suffix in ("", "-wal", "-shm"):
+        src_part = Path(f"{db_file}{suffix}")
+        if src_part.exists():
+            try:
+                quarantine = Path(f"{db_file}{suffix}.corrupt_{ts}")
+                os.replace(str(src_part), str(quarantine))
+            except Exception:
+                pass
+
+    backup_dir = _get_backup_dir()
+    if backup_dir.exists():
+        backups = sorted(
+            backup_dir.glob("clipflow_backup_*.db"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for cand in backups:
+            if verify_db_integrity(cand):
+                try:
+                    shutil.copy2(str(cand), str(db_file))
+                    sys_log.warning(
+                        f"[DB RECOVERY] Phát hiện database bị lỗi -> Đã tự động khôi phục từ backup: {cand.name}"
+                    )
+                    return True
+                except Exception as exc:
+                    sys_log.error(f"[DB RECOVERY] Lỗi copy backup {cand.name}: {exc}")
+
+    sys_log.error(
+        "[DB RECOVERY] Phát hiện database bị lỗi nhưng không có backup hợp lệ -> Đã cách ly file lỗi để tạo DB mới."
+    )
+    return False
+
+
 def init_db():
+    recover_corrupted_db_if_needed()
     conn = get_connection()
     try:
         _init_db_schema(conn)
     finally:
         conn.close()
+    if not _has_recent_backup(min_age_seconds=3600.0):
+        backup_database(max_keep=5)
 
 
 def _init_db_schema(conn):
@@ -451,6 +728,7 @@ def _init_db_schema(conn):
         sec_uid TEXT DEFAULT '',
         followers_count INTEGER DEFAULT 0,
         total_views INTEGER DEFAULT 0,
+        video_count INTEGER DEFAULT 0,
         eligible_10k INTEGER DEFAULT 0,
         notify_status TEXT DEFAULT 'tracking',
         last_checked TEXT,
@@ -469,7 +747,7 @@ def _init_db_schema(conn):
                 cursor.execute(f"ALTER TABLE gpm_profiles ADD COLUMN {col} TEXT DEFAULT ''")
             except Exception:
                 pass
-    for col, col_type in [("is_breakout", "INTEGER DEFAULT 0"), ("flop_recovering", "INTEGER DEFAULT 0"), ("flop_median_views", "REAL DEFAULT 0.0"), ("consecutive_0_count", "INTEGER DEFAULT 0")]:
+    for col, col_type in [("video_count", "INTEGER DEFAULT 0"), ("is_breakout", "INTEGER DEFAULT 0"), ("flop_recovering", "INTEGER DEFAULT 0"), ("flop_median_views", "REAL DEFAULT 0.0"), ("consecutive_0_count", "INTEGER DEFAULT 0")]:
         if col not in existing_gpm_cols:
             try:
                 cursor.execute(f"ALTER TABLE gpm_profiles ADD COLUMN {col} {col_type}")

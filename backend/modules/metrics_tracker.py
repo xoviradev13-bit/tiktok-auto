@@ -17,7 +17,8 @@ class MetricsTracker:
         min_followers_threshold: Optional[int] = None,
         min_views_threshold: int = 100000,
         require_views: bool = False,
-        creator_program: Optional[str] = None
+        creator_program: Optional[str] = None,
+        video_count: Optional[int] = None
     ) -> Dict[str, Any]:
         """
         Cập nhật số follower, view, username, nickname, tiktok_uid & sec_uid cho profile. 
@@ -99,6 +100,7 @@ class MetricsTracker:
             UPDATE gpm_profiles SET
                 followers_count = ?,
                 total_views = ?,
+                video_count = COALESCE(?, video_count),
                 tiktok_username = COALESCE(NULLIF(?, ''), tiktok_username),
                 tiktok_nickname = COALESCE(NULLIF(?, ''), tiktok_nickname),
                 tiktok_uid = COALESCE(NULLIF(?, ''), tiktok_uid),
@@ -108,7 +110,7 @@ class MetricsTracker:
                 notify_status = ?,
                 last_checked = ?
             WHERE gpm_id = ?
-            ''', (followers, total_views, clean_user, clean_nick, clean_uid, clean_sec, new_eligible, calc_creator_prog, new_notify_status, now_str, gpm_id))
+            ''', (followers, total_views, video_count, clean_user, clean_nick, clean_uid, clean_sec, new_eligible, calc_creator_prog, new_notify_status, now_str, gpm_id))
             conn.commit()
         finally:
             conn.close()

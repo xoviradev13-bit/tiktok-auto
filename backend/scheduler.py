@@ -254,34 +254,6 @@ class BackgroundScheduler:
                         pass
                     log_event("INFO", f"[WATCHDOG] 🚀 Khởi động hệ thống: Đã tự động phục hồi Task #{tid} (bị dở dang do tắt ứng dụng) về 'queued' để đăng lại.")
 
-                # Phục hồi các engagement_tasks bị dở dang ở trạng thái 'processing' khi app/máy tính tắt đột ngột
-                try:
-                    cursor.execute("""
-                        SELECT et.id, et.task_type, gp.gpm_id
-                        FROM engagement_tasks et
-                        LEFT JOIN gpm_profiles gp ON et.gpm_profile_id = gp.id
-                        WHERE et.status = 'processing'
-                    """)
-                    stuck_engs = cursor.fetchall()
-                    for et in stuck_engs:
-                        et_id = et["id"]
-                        cursor.execute("""
-                            UPDATE engagement_tasks
-                            SET status = 'pending',
-                                error_message = 'Tự động phục hồi sau khi khởi động lại ứng dụng/máy tính'
-                            WHERE id = ?
-                        """, (et_id,))
-                        conn.commit()
-                        try:
-                            from backend.modules.tiktok_tracker import set_profile_busy
-                            if et["gpm_id"]:
-                                set_profile_busy(et["gpm_id"], False)
-                        except Exception:
-                            pass
-                        log_event("INFO", f"[WATCHDOG] 🚀 Khởi động hệ thống: Đã tự động phục hồi Engagement Task #{et_id} ({et['task_type']}) về 'pending'.")
-                except Exception as e_eng_rec:
-                    log_event("WARNING", f"[WATCHDOG] Lỗi phục hồi engagement_tasks khi khởi động: {e_eng_rec}")
-
                 return
             # Runtime check
             if not self.watchdog_enabled:
@@ -501,12 +473,6 @@ class BackgroundScheduler:
                 except Exception as e:
                     log_event("WARNING", f"[UPLOAD WORKER] Lỗi xử lý hàng đợi upload: {str(e)}")
                 last_upload_check = time.time()
-            # Xử lý các nhiệm vụ tương tác 30 phút vàng (Pin comment & Auto-reply)
-            if now - last_upload_check >= 10:
-                try:
-                    self._process_pending_engagements()
-                except Exception as e:
-                    log_event("WARNING", f"[ENGAGEMENT WORKER] Lỗi xử lý tương tác 30 phút vàng: {str(e)}")
             self._wait_interruptible(3, stop_event)
 
     def _rss_loop(self, generation: Optional[int] = None, stop_event: Optional[threading.Event] = None):
@@ -578,8 +544,23 @@ class BackgroundScheduler:
     def _maintenance_loop(self, generation: Optional[int] = None, stop_event: Optional[threading.Event] = None):
         """Vòng lặp xử lý dọn dẹp file, quét follower và báo cáo telegram"""
         last_cleanup_check = 0
+        last_reap_check = 0
         while self._should_continue(generation, stop_event):
             now = time.time()
+            # 0. Dọn dẹp định kỳ các tiến trình Chrome do app mở nhưng bị rò rỉ (mỗi 3 phút)
+            if now - last_reap_check > 180:
+                try:
+                    from backend.modules.gpm_client import gpm_client
+                    from backend.modules.tiktok_tracker import get_busy_profiles
+                    busy = get_busy_profiles()
+                    with self._active_upload_lock:
+                        busy |= set(self._active_uploading_profiles)
+                    reaped = gpm_client.reap_leaked_profiles(busy, min_idle_seconds=120.0)
+                    if reaped:
+                        log_event("INFO", f"🧹 [WATCHDOG] Đã dọn dẹp {reaped} profile Chrome bị rò rỉ khỏi bộ nhớ.")
+                except Exception:
+                    pass
+                last_reap_check = time.time()
             # 1. Tự động kiểm tra dọn dẹp file MP4 đã đăng quá hạn và file log cũ > 30 ngày (mỗi 1 giờ)
             if now - last_cleanup_check > 3600:
                 try:
@@ -593,8 +574,9 @@ class BackgroundScheduler:
                 except Exception:
                     pass
                 try:
-                    from backend.database import checkpoint_wal
+                    from backend.database import checkpoint_wal, backup_database
                     checkpoint_wal()
+                    backup_database(max_keep=5)
                 except Exception:
                     pass
                 m_conn = None
@@ -818,8 +800,13 @@ class BackgroundScheduler:
                 log_event("INFO", f"⏳ [WARM-UP ONLY] Bỏ qua profile '{p_name}' ({gid}) vì đang bận ở tác vụ khác.")
                 return {"gpm_id": gid, "status": "busy"}
 
-            if stagger_idx > 0 and effective_workers > 1:
-                camp_stop_ev.wait(timeout=min(2.0, stagger_idx * 0.4))
+            from backend.modules.tiktok_tracker import acquire_browser_slot, release_browser_slot
+            slot_acquired = acquire_browser_slot(max_workers, stop_event=camp_stop_ev)
+            if not slot_acquired or _is_cancelled():
+                if slot_acquired:
+                    release_browser_slot()
+                set_profile_busy(gid, False)
+                return {"gpm_id": gid, "status": "stopped"}
 
             browser = None
             try:
@@ -892,6 +879,7 @@ class BackgroundScheduler:
                     gpm_client.stop_profile(gid)
                 except Exception:
                     pass
+                release_browser_slot()
                 set_profile_busy(gid, False)
 
         results = []
@@ -960,8 +948,10 @@ class BackgroundScheduler:
         if not self.is_running:
             return
 
+        from backend.modules.tiktok_tracker import get_active_browser_slots
         with self._active_upload_lock:
-            available_slots = max(0, self.max_parallel_uploads - len(self._active_uploading_profiles))
+            occupied_slots = max(len(self._active_uploading_profiles), get_active_browser_slots())
+            available_slots = max(0, self.max_parallel_uploads - occupied_slots)
         if available_slots <= 0:
             return
 
@@ -1280,7 +1270,13 @@ class BackgroundScheduler:
         now_dt = datetime.now()
         now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
 
+        from backend.modules.tiktok_tracker import acquire_browser_slot, release_browser_slot
+        slot_limit = max(1, int(getattr(self, "max_parallel_uploads", 1) or 1))
+        slot_acquired = False
         try:
+            slot_acquired = acquire_browser_slot(slot_limit, stop_event=getattr(self, "_stop_event", None))
+            if not slot_acquired:
+                return
             conn_pre = get_connection()
             try:
                 cursor = conn_pre.cursor()
@@ -1366,8 +1362,6 @@ class BackgroundScheduler:
                 res = {"success": False, "message": f"Ngoại lệ khi upload: {str(ex)}"}
 
             if res.get("success"):
-                camp_cfg_data = None
-                total_p = 1
                 conn = get_connection()
                 try:
                     cursor = conn.cursor()
@@ -1382,30 +1376,6 @@ class BackgroundScheduler:
                     if task.get("video_id"):
                         cursor.execute("UPDATE videos SET status = 'uploaded' WHERE id = ?", (task["video_id"],))
                     conn.commit()
-
-                    try:
-                        ch_id = task.get("channel_id")
-                        cursor.execute("""
-                            SELECT id, auto_engagement_enabled, auto_pin_comment, pin_comment_delay_mins,
-                                   auto_reply_comments, reply_comments_delay_mins, ai_provider, ai_model
-                            FROM campaigns
-                            WHERE (channel_id = ? OR channel_ids LIKE ?) AND auto_engagement_enabled = 1
-                            ORDER BY id DESC LIMIT 1
-                        """, (ch_id, f"%{ch_id}%"))
-                        camp_cfg = cursor.fetchone()
-                        if camp_cfg and camp_cfg["auto_engagement_enabled"]:
-                            camp_cfg_data = dict(camp_cfg)
-                            vid_id = task.get("video_id")
-                            if vid_id:
-                                try:
-                                    cursor.execute("SELECT COUNT(*) as cnt FROM upload_tasks WHERE video_id = ?", (vid_id,))
-                                    cnt_r = cursor.fetchone()
-                                    if cnt_r and cnt_r["cnt"] > 0:
-                                        total_p = cnt_r["cnt"]
-                                except Exception:
-                                    pass
-                    except Exception as ex_eng_cfg:
-                        log_event("WARNING", f"Lỗi đọc cấu hình Golden Engagement Tasks: {ex_eng_cfg}")
                 finally:
                     conn.close()
 
@@ -1415,76 +1385,6 @@ class BackgroundScheduler:
                     "SUCCESS", 
                     f"🚀 [GOLDEN 30-MIN] Video #{task.get('video_id')}{vtag_str} đã đăng thành công lên @{gpm_id} (Task #{task_id}) lúc {now_str}!"
                 )
-
-                if camp_cfg_data:
-                    # Thực hiện gọi AI bên ngoài mọi transaction DB để tránh giữ khóa SQLite
-                    try:
-                        camp_id = camp_cfg_data["id"]
-                        p_url = res.get("post_url", "") or ""
-                        pin_schedule_info = None
-                        reply_schedule_info = None
-                        if camp_cfg_data["auto_pin_comment"] != 0 and random.random() < 0.80:
-                            delay_p = random.randint(3, 8)
-                            pin_dt = now_dt + timedelta(minutes=delay_p, seconds=random.randint(0, 59))
-                            pin_str = pin_dt.strftime("%Y-%m-%d %H:%M:%S")
-                            curr_part = task.get("part_number") or 1
-                            from backend.modules.engagement_bot import engagement_bot
-                            seed_dict = engagement_bot.generate_seed_debate_comment(
-                                title=title,
-                                hook_copy=task.get("hook_copy") or "",
-                                part_number=curr_part,
-                                total_parts=total_p,
-                                ai_provider=camp_cfg_data["ai_provider"] or "default",
-                                ai_model=camp_cfg_data["ai_model"] or "default"
-                            )
-                            payload_json = json.dumps({
-                                "comment_text": seed_dict.get("comment", ""),
-                                "language": seed_dict.get("language", "vi"),
-                                "created_reason": "auto_pilot_campaign"
-                            }, ensure_ascii=False)
-                            pin_schedule_info = (pin_str, payload_json, seed_dict.get("comment"))
-
-                        if camp_cfg_data["auto_reply_comments"] != 0:
-                            delay_r = max(5, camp_cfg_data["reply_comments_delay_mins"] or 20)
-                            rep_dt = now_dt + timedelta(minutes=delay_r, seconds=random.randint(0, 120))
-                            reply_schedule_info = rep_dt.strftime("%Y-%m-%d %H:%M:%S")
-
-                        if pin_schedule_info or reply_schedule_info:
-                            eng_conn = get_connection()
-                            try:
-                                eng_cur = eng_conn.cursor()
-                                if pin_schedule_info:
-                                    pin_str, payload_json, seed_comment = pin_schedule_info
-                                    eng_cur.execute("""
-                                        SELECT COUNT(*) as cnt FROM engagement_tasks
-                                        WHERE upload_task_id = ? AND task_type = 'pin_comment'
-                                    """, (task_id,))
-                                    if eng_cur.fetchone()["cnt"] == 0:
-                                        eng_cur.execute("""
-                                            INSERT INTO engagement_tasks (
-                                                upload_task_id, campaign_id, gpm_profile_id, post_url,
-                                                task_type, status, scheduled_time, payload
-                                            ) VALUES (?, ?, ?, ?, 'pin_comment', 'pending', ?, ?)
-                                        """, (task_id, camp_id, task.get("gpm_profile_id"), p_url, pin_str, payload_json))
-                                        log_event("SUCCESS", f"🔥 [GOLDEN 30-MIN] Đã lên lịch tự động Ghim comment mồi cho Task #{task_id} lúc {pin_str}: '{seed_comment}'")
-                                if reply_schedule_info:
-                                    eng_cur.execute("""
-                                        SELECT COUNT(*) as cnt FROM engagement_tasks
-                                        WHERE upload_task_id = ? AND task_type = 'reply_comments'
-                                    """, (task_id,))
-                                    if eng_cur.fetchone()["cnt"] == 0:
-                                        eng_cur.execute("""
-                                            INSERT INTO engagement_tasks (
-                                                upload_task_id, campaign_id, gpm_profile_id, post_url,
-                                                task_type, status, scheduled_time
-                                            ) VALUES (?, ?, ?, ?, 'reply_comments', 'pending', ?)
-                                        """, (task_id, camp_id, task.get("gpm_profile_id"), p_url, reply_schedule_info))
-                                        log_event("SUCCESS", f"💬 [GOLDEN 30-MIN] Đã lên lịch tự động Rep bình luận khán giả cho Task #{task_id} lúc {reply_schedule_info}")
-                                eng_conn.commit()
-                            finally:
-                                eng_conn.close()
-                    except Exception as ex_eng:
-                        log_event("WARNING", f"Lỗi khởi tạo Golden Engagement Tasks: {ex_eng}")
 
                 # Gửi thông báo nhắc nhở checklist tới Telegram
                 try:
@@ -1565,81 +1465,10 @@ class BackgroundScheduler:
         except Exception as e_task:
             log_event("ERROR", f"[UPLOAD WORKER] Lỗi thực thi Task #{task_id}: {e_task}")
         finally:
+            if slot_acquired:
+                release_browser_slot()
             with self._active_upload_lock:
                 self._active_uploading_profiles.discard(gpm_id)
-    def _process_pending_engagements(self):
-        """Worker quét và thực thi các nhiệm vụ Golden 30-Minute Engagement tới hạn (có giới hạn quá hạn theo loại tác vụ)"""
-        if not self.is_running:
-            return
-        conn = get_connection()
-        cursor = conn.cursor()
-        try:
-            now_dt = datetime.now()
-            now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
-            cursor.execute('''
-                SELECT et.id, et.task_type, et.gpm_profile_id, et.scheduled_time, gp.gpm_id
-                FROM engagement_tasks et
-                JOIN gpm_profiles gp ON et.gpm_profile_id = gp.id
-                WHERE et.status = 'pending'
-                  AND (et.scheduled_time IS NULL OR et.scheduled_time <= ?)
-                ORDER BY et.scheduled_time ASC, et.id ASC
-            ''', (now_str,))
-            due_tasks = [dict(r) for r in cursor.fetchall()]
-            if not due_tasks:
-                return
 
-            # Giới hạn quá hạn hợp lý theo loại tác vụ:
-            # - pin_comment: quá 6 giờ coi như hết cửa sổ Golden 30-Min -> bỏ qua
-            # - reply_comments: vẫn có giá trị trong 48 giờ đầu -> quá 48 giờ mới bỏ qua
-            max_age_hours_map = {
-                "pin_comment": 6,
-                "reply_comments": 48,
-            }
 
-            from backend.modules.engagement_bot import engagement_bot
-            from backend.modules.tiktok_tracker import is_profile_busy
-
-            dispatched = False
-            for dt in due_tasks:
-                t_id = dt["id"]
-                t_type = dt["task_type"]
-                g_id = dt["gpm_id"]
-                sched_str = dt.get("scheduled_time")
-
-                max_hours = max_age_hours_map.get(t_type, 24)
-                if sched_str:
-                    try:
-                        sched_dt = datetime.strptime(sched_str[:19], "%Y-%m-%d %H:%M:%S")
-                        if (now_dt - sched_dt) > timedelta(hours=max_hours):
-                            cursor.execute(
-                                "UPDATE engagement_tasks SET status = 'skipped', error_message = ? WHERE id = ?",
-                                (f"Bỏ qua tự động: Quá hạn cửa sổ tương tác (>{max_hours}h kể từ {sched_str})", t_id),
-                            )
-                            conn.commit()
-                            log_event(
-                                "INFO",
-                                f"[ENGAGEMENT WORKER] ⏭️ Bỏ qua Engagement Task #{t_id} ({t_type}) do quá hạn >{max_hours}h (lịch: {sched_str}).",
-                            )
-                            continue
-                    except Exception:
-                        pass
-
-                if dispatched or is_profile_busy(g_id):
-                    continue
-                if t_type == "pin_comment":
-                    threading.Thread(
-                        target=engagement_bot.execute_pin_comment_task,
-                        args=(t_id,),
-                        daemon=True
-                    ).start()
-                    dispatched = True
-                elif t_type == "reply_comments":
-                    threading.Thread(
-                        target=engagement_bot.execute_reply_comments_task,
-                        args=(t_id,),
-                        daemon=True
-                    ).start()
-                    dispatched = True
-        finally:
-            conn.close()
 scheduler = BackgroundScheduler()

@@ -164,10 +164,25 @@ class GPMClient:
         self._active_profile_ports: Dict[str, str] = {}
         self._ports_lock = threading.Lock()
         self._start_lock = threading.Lock()
+        self._next_start_allowed: float = 0.0
+        self._start_stagger_seconds: float = 1.25
+        self._started_profiles_lock = threading.Lock()
+        self._started_profile_timestamps: Dict[str, float] = {}
+
+    def _acquire_start_stagger_slot(self) -> None:
+        """Giãn cách thời điểm gọi API mở profile mà không giữ lock suốt lúc chờ Chrome khởi động."""
+        with self._start_lock:
+            now_mono = time.monotonic()
+            wait_s = self._next_start_allowed - now_mono
+            if wait_s > 0:
+                time.sleep(wait_s)
+            self._next_start_allowed = time.monotonic() + self._start_stagger_seconds
 
     def _remember_profile_port(self, profile_id: str, remote_addr: Optional[str]) -> None:
         if not profile_id or not remote_addr:
             return
+        with self._started_profiles_lock:
+            self._started_profile_timestamps[profile_id] = time.monotonic()
         import re
         m = re.search(r":(\d+)(?:/|$)", str(remote_addr))
         if m:
@@ -633,21 +648,20 @@ class GPMClient:
                 if target_url:
                     url += f"&url={urllib.parse.quote(target_url)}"
 
-            with self._start_lock:
-                resp = None
-                for _api_try in range(2):
-                    resp = requests.get(url, timeout=30)
-                    if resp.status_code == 200:
-                        try:
-                            _probe = resp.json()
-                            if _probe.get("success") and isinstance(_probe.get("data"), str):
-                                # GPMLoginGlobal v5 đôi khi trả fallback "GPMLogin Global API" khi quá tải request đồng thời
-                                time.sleep(1.0)
-                                continue
-                        except Exception:
-                            pass
-                    break
-                time.sleep(0.35)
+            resp = None
+            for _api_try in range(2):
+                self._acquire_start_stagger_slot()
+                resp = requests.get(url, timeout=30)
+                if resp.status_code == 200:
+                    try:
+                        _probe = resp.json()
+                        if _probe.get("success") and isinstance(_probe.get("data"), str):
+                            # GPMLoginGlobal v5 đôi khi trả fallback "GPMLogin Global API" khi quá tải request đồng thời
+                            time.sleep(1.0)
+                            continue
+                    except Exception:
+                        pass
+                break
             if resp is not None and resp.status_code == 200:
                 json_data = resp.json()
                 if json_data.get("success") is False:
@@ -774,7 +788,32 @@ class GPMClient:
         self.kill_profile_processes(profile_id)
         with self._ports_lock:
             self._active_profile_ports.pop(profile_id, None)
+        with self._started_profiles_lock:
+            self._started_profile_timestamps.pop(profile_id, None)
         return True
+
+    def reap_leaked_profiles(self, busy_profile_ids: set, min_idle_seconds: float = 120.0) -> int:
+        """Dọn dẹp các tiến trình Chrome do app mở nhưng đã rò rỉ khỏi danh sách bận."""
+        now_mono = time.monotonic()
+        leaked: List[str] = []
+        with self._started_profiles_lock:
+            for pid, started_ts in list(self._started_profile_timestamps.items()):
+                if pid in busy_profile_ids:
+                    continue
+                if (now_mono - started_ts) >= min_idle_seconds:
+                    leaked.append(pid)
+        reaped = 0
+        for pid in leaked:
+            try:
+                if self.kill_profile_processes(pid):
+                    reaped += 1
+            except Exception:
+                pass
+            with self._ports_lock:
+                self._active_profile_ports.pop(pid, None)
+            with self._started_profiles_lock:
+                self._started_profile_timestamps.pop(pid, None)
+        return reaped
 
     def kill_profile_processes(self, profile_id: str) -> bool:
         """Đảm bảo tắt các tiến trình Chrome của profile nếu bị kẹt ngầm (dò CommandLine & CDP port, nhanh <0.5s)."""

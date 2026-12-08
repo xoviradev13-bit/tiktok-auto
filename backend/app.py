@@ -1120,7 +1120,9 @@ def list_gpm_profiles():
         for r in rows:
             pid = r.get("id")
             p_stat = pv_stats.get(pid) or ut_stats.get(pid, {})
-            r["total_posts"] = p_stat.get("total_posts", 0)
+            r["total_posts"] = max(int(r.get("video_count") or 0), int(p_stat.get("total_posts") or 0))
+            r["total_videos"] = r["total_posts"]
+            r["tiktok_video_count"] = r["total_posts"]
             r["avg_views"] = round(p_stat.get("avg_views", 0.0), 1)
             r["max_views"] = p_stat.get("max_views", 0)
 
@@ -1280,13 +1282,17 @@ def get_gpm_profile_detail(gpm_id: str):
             if total_posts == 0 and ut_posts > 0:
                 total_posts, avg_views, max_views = ut_posts, ut_avg_views, ut_max_views
 
+            total_posts = max(int(profile.get("video_count") or 0), total_posts)
             profile["tiktok_video_count"] = total_posts
+            profile["total_videos"] = total_posts
             profile["total_posts"] = total_posts
             profile["avg_views"] = avg_views
             profile["max_views"] = max_views
         except Exception:
-            profile["tiktok_video_count"] = ut_posts
-            profile["total_posts"] = ut_posts
+            fallback_posts = max(int(profile.get("video_count") or 0), ut_posts)
+            profile["tiktok_video_count"] = fallback_posts
+            profile["total_videos"] = fallback_posts
+            profile["total_posts"] = fallback_posts
             profile["avg_views"] = ut_avg_views
             profile["max_views"] = ut_max_views
 
@@ -2436,7 +2442,7 @@ def get_pipeline_status():
 
         cursor.execute('''
             SELECT 
-                COALESCE(SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status IN ('queued', 'processing') THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END), 0)
             FROM upload_tasks
         ''')
@@ -2448,19 +2454,34 @@ def get_pipeline_status():
         active_campaigns = cursor.fetchone()[0]
 
         cursor.execute('''
-            SELECT v.id, v.title, v.duration,
-                   CASE 
-                       WHEN EXISTS (SELECT 1 FROM upload_tasks ut WHERE ut.video_id = v.id AND ut.status = 'completed') THEN 'uploaded'
-                       WHEN EXISTS (SELECT 1 FROM upload_tasks ut WHERE ut.video_id = v.id AND ut.status IN ('queued', 'processing')) THEN 'queued'
-                       ELSE v.status
-                   END as status,
-                   v.created_at, v.channel_id,
+            SELECT v.id, v.title, v.duration, v.status, v.created_at, v.channel_id,
                    COALESCE(c.display_name, c.title, 'Kênh ngoài') as channel_name
             FROM videos v
             LEFT JOIN channels c ON v.channel_id = c.channel_id
+            WHERE v.status = 'downloaded'
+              AND NOT EXISTS (
+                  SELECT 1 FROM upload_tasks ut
+                  WHERE ut.video_id = v.id AND ut.status IN ('completed', 'queued', 'processing')
+              )
             ORDER BY v.id DESC LIMIT 50
         ''')
-        recent_videos = [dict(r) for r in cursor.fetchall()]
+        recent_downloaded = [dict(r) for r in cursor.fetchall()]
+
+        cursor.execute('''
+            SELECT v.id, v.title, v.duration, v.status, v.created_at, v.channel_id,
+                   COALESCE(c.display_name, c.title, 'Kênh ngoài') as channel_name
+            FROM videos v
+            LEFT JOIN channels c ON v.channel_id = c.channel_id
+            WHERE v.status = 'rendered'
+              AND NOT EXISTS (
+                  SELECT 1 FROM upload_tasks ut
+                  WHERE ut.video_id = v.id AND ut.status IN ('completed', 'queued', 'processing')
+              )
+            ORDER BY v.id DESC LIMIT 50
+        ''')
+        recent_rendered = [dict(r) for r in cursor.fetchall()]
+
+        recent_videos = sorted(recent_downloaded + recent_rendered, key=lambda r: r["id"], reverse=True)
         for r in recent_videos:
             ca = r.get("created_at") or ""
             if ca.startswith("2026-11-30 01:"):
@@ -2476,9 +2497,24 @@ def get_pipeline_status():
             FROM upload_tasks ut
             LEFT JOIN gpm_profiles gp ON ut.gpm_profile_id = gp.id
             LEFT JOIN videos v ON ut.video_id = v.id
-            ORDER BY ut.id DESC LIMIT 50
+            WHERE ut.status IN ('queued', 'processing')
+            ORDER BY COALESCE(ut.scheduled_time, ut.created_at) ASC, ut.id ASC
+            LIMIT 50
         ''')
-        recent_tasks = [dict(r) for r in cursor.fetchall()]
+        recent_scheduled_tasks = [dict(r) for r in cursor.fetchall()]
+
+        cursor.execute('''
+            SELECT ut.*, gp.name as gpm_profile_name, gp.tiktok_username, v.title as video_title
+            FROM upload_tasks ut
+            LEFT JOIN gpm_profiles gp ON ut.gpm_profile_id = gp.id
+            LEFT JOIN videos v ON ut.video_id = v.id
+            WHERE ut.status = 'completed'
+            ORDER BY COALESCE(ut.uploaded_at, ut.created_at) DESC, ut.id DESC
+            LIMIT 50
+        ''')
+        recent_completed_tasks = [dict(r) for r in cursor.fetchall()]
+
+        recent_tasks = recent_scheduled_tasks + recent_completed_tasks
         for t in recent_tasks:
             for f in ("created_at", "uploaded_at"):
                 val = t.get(f) or ""
@@ -2718,55 +2754,63 @@ def cleanup_uploaded_files(retention_mode=None, custom_days=None):
             GROUP BY v.id
         ''')
         tasks = [dict(r) for r in cursor.fetchall()]
-
-        files_deleted = 0
-        bytes_freed = 0
-        cleaned_video_ids = set()
-        now = datetime.now()
-
-        for t in tasks:
-            uploaded_at_str = t["uploaded_at"]
-            try:
-                cleaned_str = str(uploaded_at_str).replace("T", " ").replace("Z", "")[:19]
-                task_time = datetime.strptime(cleaned_str, "%Y-%m-%d %H:%M:%S")
-            except Exception:
-                task_time = now
-
-            age_seconds = (now - task_time).total_seconds()
-            threshold_seconds = target_days * 86400
-
-            if age_seconds >= threshold_seconds:
-                v_id = t["video_id"]
-                dp = t.get("download_path")
-                rp = t.get("rendered_path")
-                removed_any = False
-
-                if dp and os.path.exists(dp):
-                    try:
-                        bytes_freed += os.path.getsize(dp)
-                        os.remove(dp)
-                        files_deleted += 1
-                        removed_any = True
-                    except Exception:
-                        pass
-
-                if rp and os.path.exists(rp):
-                    try:
-                        bytes_freed += os.path.getsize(rp)
-                        os.remove(rp)
-                        files_deleted += 1
-                        removed_any = True
-                    except Exception:
-                        pass
-
-                if removed_any or (dp and not os.path.exists(dp)) or (rp and not os.path.exists(rp)):
-                    cursor.execute("UPDATE videos SET download_path = '', rendered_path = '' WHERE id = ?", (v_id,))
-                    cleaned_video_ids.add(v_id)
-
-        conn.commit()
-        conn.close()
     finally:
         conn.close()
+
+    files_deleted = 0
+    bytes_freed = 0
+    cleaned_video_ids = set()
+    now = datetime.now()
+
+    for t in tasks:
+        uploaded_at_str = t["uploaded_at"]
+        try:
+            cleaned_str = str(uploaded_at_str).replace("T", " ").replace("Z", "")[:19]
+            task_time = datetime.strptime(cleaned_str, "%Y-%m-%d %H:%M:%S")
+        except Exception:
+            task_time = now
+
+        age_seconds = (now - task_time).total_seconds()
+        threshold_seconds = target_days * 86400
+
+        if age_seconds >= threshold_seconds:
+            v_id = t["video_id"]
+            dp = t.get("download_path")
+            rp = t.get("rendered_path")
+            removed_any = False
+
+            if dp and os.path.exists(dp):
+                try:
+                    bytes_freed += os.path.getsize(dp)
+                    os.remove(dp)
+                    files_deleted += 1
+                    removed_any = True
+                except Exception:
+                    pass
+
+            if rp and os.path.exists(rp):
+                try:
+                    bytes_freed += os.path.getsize(rp)
+                    os.remove(rp)
+                    files_deleted += 1
+                    removed_any = True
+                except Exception:
+                    pass
+
+            if removed_any or (dp and not os.path.exists(dp)) or (rp and not os.path.exists(rp)):
+                cleaned_video_ids.add(v_id)
+
+    if cleaned_video_ids:
+        w_conn = get_connection()
+        try:
+            w_cur = w_conn.cursor()
+            w_cur.executemany(
+                "UPDATE videos SET download_path = '', rendered_path = '' WHERE id = ?",
+                [(vid,) for vid in cleaned_video_ids],
+            )
+            w_conn.commit()
+        finally:
+            w_conn.close()
 
     mb_freed = round(bytes_freed / (1024 * 1024), 2)
     if files_deleted > 0:
@@ -3097,7 +3141,7 @@ def create_campaign(req: CreateCampaignRequest):
             1 if req.shorts_keep_original is None or req.shorts_keep_original != 0 else 0,
             1 if req.disable_subtitle_for_shorts else 0,
             req.subtitle_position or 'center',
-            1 if req.auto_engagement_enabled else 0,
+            0,  # Engagement bot removed
             1 if req.auto_pin_comment != 0 else 0,
             req.pin_comment_delay_mins or 3,
             1 if req.auto_reply_comments != 0 else 0,
@@ -3428,7 +3472,7 @@ def update_campaign(campaign_id: int, req: CreateCampaignRequest, bg_tasks: Back
             1 if req.shorts_keep_original is None or req.shorts_keep_original != 0 else 0,
             1 if req.disable_subtitle_for_shorts else 0,
             req.subtitle_position or 'center',
-            1 if req.auto_engagement_enabled else 0,
+            0,  # Engagement bot removed
             1 if req.auto_pin_comment != 0 else 0,
             req.pin_comment_delay_mins or 3,
             1 if req.auto_reply_comments != 0 else 0,
@@ -3728,47 +3772,6 @@ def get_campaign_logs(campaign_id: int):
         "assigned_profiles": assigned_profiles,
         "logs": c_logs[:80]
     }
-
-@app.get("/api/engagement/tasks")
-def list_engagement_tasks(limit: int = 50):
-    conn = get_connection()
-    try:
-        cursor = conn.cursor()
-        cursor.execute('''
-            SELECT et.*, gp.name as profile_name, gp.tiktok_username,
-                   ut.title, ut.variant_tag, c.name as campaign_name
-            FROM engagement_tasks et
-            LEFT JOIN gpm_profiles gp ON et.gpm_profile_id = gp.id
-            LEFT JOIN upload_tasks ut ON et.upload_task_id = ut.id
-            LEFT JOIN campaigns c ON et.campaign_id = c.id
-            ORDER BY et.id DESC LIMIT ?
-        ''', (limit,))
-        rows = [dict(r) for r in cursor.fetchall()]
-        conn.close()
-    finally:
-        conn.close()
-    return rows
-
-@app.post("/api/engagement/tasks/{task_id}/run")
-def run_engagement_task(task_id: int):
-    conn = get_connection()
-    try:
-        cursor = conn.cursor()
-        cursor.execute("SELECT id, task_type FROM engagement_tasks WHERE id = ?", (task_id,))
-        row = cursor.fetchone()
-        conn.close()
-    finally:
-        conn.close()
-    if not row:
-        raise HTTPException(status_code=404, detail="Không tìm thấy nhiệm vụ tương tác")
-
-    from backend.modules.engagement_bot import engagement_bot
-    t_type = row["task_type"]
-    if t_type == "pin_comment":
-        res = engagement_bot.execute_pin_comment_task(task_id)
-    else:
-        res = engagement_bot.execute_reply_comments_task(task_id)
-    return res
 
 @app.post("/api/campaigns/{campaign_id}/test-run")
 def test_run_campaign(campaign_id: int, bg_tasks: BackgroundTasks):

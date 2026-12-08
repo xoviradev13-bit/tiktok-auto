@@ -96,6 +96,58 @@ def try_acquire_profile_busy(gpm_id: str) -> bool:
         _busy_profiles.add(gpm_id)
         return True
 
+
+def get_busy_profiles() -> set:
+    """Trả về bản sao danh sách profile đang bận hiện tại."""
+    with _busy_profiles_lock:
+        return set(_busy_profiles)
+
+
+_browser_slot_cond = threading.Condition()
+_active_browser_slots = 0
+
+
+def get_active_browser_slots() -> int:
+    """Số trình duyệt đang mở đồng thời trên toàn hệ thống (Upload + Warm-up)."""
+    with _browser_slot_cond:
+        return _active_browser_slots
+
+
+def acquire_browser_slot(
+    max_slots: int,
+    stop_event: Optional[threading.Event] = None,
+    timeout: Optional[float] = None,
+) -> bool:
+    """Chờ và chiếm 1 slot trình duyệt toàn cục (cửa sổ trượt theo `max_slots`)."""
+    global _active_browser_slots
+    limit = max(1, int(max_slots or 1))
+    deadline = (time.monotonic() + timeout) if timeout is not None else None
+    with _browser_slot_cond:
+        while _active_browser_slots >= limit:
+            if stop_event is not None and stop_event.is_set():
+                return False
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return False
+                wait_s = min(0.5, rem)
+            else:
+                wait_s = 0.5
+            _browser_slot_cond.wait(timeout=wait_s)
+        if stop_event is not None and stop_event.is_set():
+            return False
+        _active_browser_slots += 1
+        return True
+
+
+def release_browser_slot() -> None:
+    """Trả 1 slot trình duyệt toàn cục và đánh thức worker đang chờ ngay lập tức."""
+    global _active_browser_slots
+    with _browser_slot_cond:
+        if _active_browser_slots > 0:
+            _active_browser_slots -= 1
+        _browser_slot_cond.notify_all()
+
 class TikTokTracker:
     def __init__(self):
         pass
@@ -200,8 +252,9 @@ class TikTokTracker:
                         }
                     } catch(e) {}
 
-                    // 4.2. Truy vấn trực tiếp trang cá nhân chính chủ /@authUsername để lấy số follower chuẩn xác
-                    if (followersRaw === null || followersRaw === undefined || followersRaw === 0 || followersRaw === '0') {
+                    // 4.2. Truy vấn trực tiếp trang cá nhân chính chủ /@authUsername để lấy số follower & tổng videoCount chuẩn xác
+                    let videoCount = null;
+                    if (authUsername) {
                         try {
                             const uClean = authUsername.replace(/^@/, '').trim();
                             const pRes = await fetch(`https://www.tiktok.com/@${uClean}`, {
@@ -215,10 +268,17 @@ class TikTokTracker:
                                     const userInfo = parsed?.["__DEFAULT_SCOPE__"]?.["webapp.user-detail"]?.userInfo;
                                     // ĐẢM BẢO CHỈ LẤY SỐ LIỆU NẾU TRANG KHỚP CHÍNH XÁC AUTHENTICATED USERNAME
                                     if (userInfo?.user?.uniqueId && userInfo.user.uniqueId.toLowerCase() === uClean.toLowerCase()) {
-                                        if (userInfo.stats?.followerCount !== undefined) {
+                                        if (userInfo.stats?.videoCount !== undefined) {
+                                            videoCount = Number(userInfo.stats.videoCount);
+                                        }
+                                        if ((followersRaw === null || followersRaw === undefined || followersRaw === 0 || followersRaw === '0') && userInfo.stats?.followerCount !== undefined) {
                                             followersRaw = userInfo.stats.followerCount;
                                         }
                                     }
+                                }
+                                if (videoCount === null) {
+                                    const vm = htmlText.match(/"videoCount":\s*(\d+)/i);
+                                    if (vm) videoCount = parseInt(vm[1], 10);
                                 }
                                 if (followersRaw === null || followersRaw === undefined) {
                                     const fm = htmlText.match(/"followerCount":\s*(\d+)/i) || htmlText.match(/"fanCount":\s*(\d+)/i);
@@ -368,6 +428,7 @@ class TikTokTracker:
                         userId: authUserId,
                         secUid: authSecUid,
                         followersRaw: followersRaw,
+                        videoCount: videoCount,
                         views30d: views30d,
                         views7d: views7d,
                         creatorProgram: creatorProgram,
@@ -422,6 +483,9 @@ class TikTokTracker:
             else:
                 views_7d = sum_video_views_last_7_days(browser_videos)
 
+            raw_vc = raw.get("videoCount")
+            video_count = int(raw_vc) if raw_vc is not None else None
+
             return {
                 "is_logged_in": is_logged_in,
                 "username": username if is_logged_in else None,
@@ -430,6 +494,7 @@ class TikTokTracker:
                 "tiktok_uid": raw.get("userId") if is_logged_in else None,
                 "sec_uid": raw.get("secUid") if is_logged_in else None,
                 "followers": followers if is_logged_in else 0,
+                "video_count": video_count if is_logged_in else 0,
                 "views_30d": views_30d if is_logged_in else 0,
                 "views_7d": views_7d if is_logged_in else 0,
                 "creator_program": creator_program if is_logged_in else "unknown",
@@ -595,6 +660,8 @@ class TikTokTracker:
                     cp_status = session_result.get("creator_program")
                     if not cp_status:
                         cp_status = "active" if f_count >= 10000 else "ineligible"
+                    z_videos = session_result.get("videos") or []
+                    z_vcount = session_result.get("video_count")
                     update_res = metrics_tracker.update_profile_stats(
                         gpm_id=gpm_id,
                         followers=f_count,
@@ -604,11 +671,11 @@ class TikTokTracker:
                         tiktok_uid=t_uid,
                         sec_uid=s_uid,
                         platform="tiktok",
-                        creator_program=cp_status
+                        creator_program=cp_status,
+                        video_count=z_vcount
                     )
 
                     # Tự động lưu video và tính lại Flop Status (ZeroRAM Path)
-                    z_videos = session_result.get("videos") or []
                     try:
                         from backend.modules.channel_evaluator import upsert_profile_videos, recalculate_profile_flop
                         conn_z = get_connection()
@@ -795,6 +862,7 @@ class TikTokTracker:
                 from backend.modules.gpm_profile_reader import sum_video_views_last_30_days
                 b_views_30d = int(result.get("views_30d") if result.get("views_30d") is not None else sum_video_views_last_30_days(b_videos))
 
+                b_vcount = result.get("video_count")
                 update_res = metrics_tracker.update_profile_stats(
                     gpm_id=gpm_id,
                     followers=f_count,
@@ -804,7 +872,8 @@ class TikTokTracker:
                     tiktok_uid=t_uid,
                     sec_uid=s_uid,
                     platform="tiktok",
-                    creator_program=cp_status
+                    creator_program=cp_status,
+                    video_count=b_vcount
                 )
                 account_health.update_health_status(gpm_id, "active", "")
                 

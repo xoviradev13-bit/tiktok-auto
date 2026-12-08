@@ -645,15 +645,40 @@ def fetch_account_info_from_gpm(profile_id: str, storage_path_hint: Optional[str
         except Exception:
             pass
 
-        # Bước 1.4: Fallback trang cá nhân
-        if is_logged_in and username and followers == 0:
+        # Bước 1.4: Lấy tổng số video (videoCount) & fallback follower từ trang cá nhân
+        video_count = None
+        if is_logged_in and username:
             try:
                 u_clean = username.lstrip("@").strip()
                 r_page = sess.get(f"https://www.tiktok.com/@{u_clean}", timeout=8)
                 if r_page.status_code == 200:
-                    fm = re.search(r'"followerCount":\s*(\d+)', r_page.text) or re.search(r'"fanCount":\s*(\d+)', r_page.text)
-                    if fm:
-                        followers = int(fm.group(1))
+                    rehy_m = re.search(
+                        r'<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>([\s\S]*?)<\/script>',
+                        r_page.text,
+                    )
+                    if rehy_m:
+                        try:
+                            rehy_data = json.loads(rehy_m.group(1))
+                            u_info = (
+                                rehy_data.get("__DEFAULT_SCOPE__", {})
+                                .get("webapp.user-detail", {})
+                                .get("userInfo", {})
+                            )
+                            u_stats = u_info.get("stats") or {}
+                            if u_stats.get("videoCount") is not None:
+                                video_count = int(u_stats["videoCount"])
+                            if followers == 0 and u_stats.get("followerCount") is not None:
+                                followers = int(u_stats["followerCount"])
+                        except Exception:
+                            pass
+                    if video_count is None:
+                        vm = re.search(r'"videoCount":\s*(\d+)', r_page.text)
+                        if vm:
+                            video_count = int(vm.group(1))
+                    if followers == 0:
+                        fm = re.search(r'"followerCount":\s*(\d+)', r_page.text) or re.search(r'"fanCount":\s*(\d+)', r_page.text)
+                        if fm:
+                            followers = int(fm.group(1))
             except Exception:
                 pass
 
@@ -673,7 +698,8 @@ def fetch_account_info_from_gpm(profile_id: str, storage_path_hint: Optional[str
                 views_30d = sum_video_views_last_30_days(videos)
                 views_7d = sum_video_views_last_7_days(videos)
 
-            log_event("INFO", f"✅ [GPMZeroRAM] {profile_id}: TikTok @{username} ({nickname}) - {followers:,} followers ({views_30d:,} views 30d, {len(videos)} videos cào được, Creator Program: {creator_program})")
+            vc_str = f"{video_count}" if video_count is not None else "N/A"
+            log_event("INFO", f"✅ [GPMZeroRAM] {profile_id}: TikTok @{username} ({nickname}) - {followers:,} followers ({views_30d:,} views 30d, {vc_str} tổng video / {len(videos)} cào được, Creator Program: {creator_program})")
             return {
                 "found": True,
                 "is_logged_in": True,
@@ -688,10 +714,11 @@ def fetch_account_info_from_gpm(profile_id: str, storage_path_hint: Optional[str
                 "followers": followers,
                 "views_30d": views_30d,
                 "views_7d": views_7d,
+                "video_count": video_count,
                 "creator_program": creator_program,
                 "videos": videos,
                 "source": "gpm_profile",
-                "message": f"OK: @{username} ({followers:,} followers, {len(videos)} videos)"
+                "message": f"OK: @{username} ({followers:,} followers, {vc_str} videos)"
             }
 
     # ─── 2. KIỂM TRA PHIÊN YOUTUBE / GOOGLE ──────────────────────────────────

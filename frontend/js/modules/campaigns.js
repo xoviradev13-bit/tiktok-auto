@@ -269,7 +269,7 @@ async function loadPipelineStatus(isManual = false, triggerBtn = null) {
         }
 
         // 4. Kanban Columns
-        renderKanbanPipeline(recent, data.recent_upload_tasks || []);
+        renderKanbanPipeline(recent, data.recent_upload_tasks || [], data);
 
         if (isManual && typeof showToast === 'function') {
             const upTasks = data.recent_upload_tasks || [];
@@ -296,7 +296,7 @@ async function loadPipelineStatus(isManual = false, triggerBtn = null) {
     }
 }
 
-function renderKanbanPipeline(videos, uploadTasks) {
+function renderKanbanPipeline(videos, uploadTasks, pipelineData = null) {
     const colDl = document.getElementById('kanbanColDownloaded');
     const colRd = document.getElementById('kanbanColRendered');
     const colSc = document.getElementById('kanbanColScheduled');
@@ -309,13 +309,13 @@ function renderKanbanPipeline(videos, uploadTasks) {
 
     const downloaded = videos.filter(v => v.status === 'downloaded');
     const rendered = videos.filter(v => v.status === 'rendered');
-    const scheduled = uploadTasks.filter(t => t.status === 'queued' || t.status === 'processing' || t.status === 'failed');
+    const scheduled = uploadTasks.filter(t => t.status === 'queued' || t.status === 'processing');
     const uploaded = uploadTasks.filter(t => t.status === 'completed');
 
-    if (cntDl) cntDl.textContent = downloaded.length;
-    if (cntRd) cntRd.textContent = rendered.length;
-    if (cntSc) cntSc.textContent = scheduled.length;
-    if (cntUp) cntUp.textContent = uploaded.length;
+    if (cntDl) cntDl.textContent = pipelineData?.video_stats?.downloaded ?? downloaded.length;
+    if (cntRd) cntRd.textContent = pipelineData?.video_stats?.rendered ?? rendered.length;
+    if (cntSc) cntSc.textContent = pipelineData?.queued_count ?? scheduled.length;
+    if (cntUp) cntUp.textContent = pipelineData?.uploaded_count ?? uploaded.length;
 
     const renderCard = (v, actionType) => `
         <div class="kanban-task-card">
