@@ -142,8 +142,19 @@ class AccountWarmupManager:
         feed_ready = False
         try:
             current_url = page.url.lower()
-            if "tiktok.com" not in current_url or "upload" in current_url or "creator-center" in current_url:
-                page.goto("https://www.tiktok.com/foryou", wait_until="domcontentloaded", timeout=45000)
+            if "tiktok.com/foryou" not in current_url:
+                for _goto_try in range(2):
+                    if stop_signal and stop_signal.is_set():
+                        break
+                    try:
+                        page.goto("https://www.tiktok.com/foryou", wait_until="domcontentloaded", timeout=60000)
+                        break
+                    except Exception as goto_err:
+                        if _goto_try == 0 and not (stop_signal and stop_signal.is_set()):
+                            logger.warning(f"Lần thử 1 mở TikTok For You bị lỗi/timeout ({goto_err}) -> Thử lại lần 2...")
+                            time.sleep(1.5)
+                        else:
+                            raise
             for _ in range(25):
                 if stop_signal and stop_signal.is_set():
                     break
@@ -201,6 +212,10 @@ class AccountWarmupManager:
                 "comments_peeked": 0,
                 "duration_minutes": round((time.time() - start_time) / 60.0, 2),
             }
+
+        # Bắt đầu tính thời lượng lướt thực tế sau khi trang For You đã tải và sẵn sàng
+        start_time = time.time()
+        end_time = start_time + max_duration_seconds
 
         # 2. Đóng các popup che màn hình (Login prompt, Cookies banner)
         self._dismiss_initial_overlays(page)
@@ -274,7 +289,73 @@ class AccountWarmupManager:
                 log_event("INFO", f"[WARM-UP FEED] Nhận tín hiệu dừng sớm sau {videos_watched} video.")
                 break
 
-            # Passive watch-only warmup: skip programmatic like/comment clicks to avoid triggering TikTok slider captchas.
+            # Tương tác nhẹ ngẫu nhiên (tối đa vài lần mỗi phiên để giữ độ tự nhiên & tránh kích hoạt captcha)
+            if likes_given < 3 and random.random() < 0.12:
+                try:
+                    like_btn = page.locator('[data-e2e="like-icon"] button, [data-e2e="like-icon"], button[aria-label*="Like" i], button[aria-label*="Thích" i]').first
+                    if like_btn.is_visible(timeout=800):
+                        if like_btn.get_attribute("aria-pressed") != "true":
+                            like_btn.click()
+                            likes_given += 1
+                            time.sleep(random.uniform(0.8, 1.5))
+                except Exception:
+                    pass
+
+            if comments_peeked < 2 and random.random() < 0.08 and not (stop_signal and stop_signal.is_set()):
+                try:
+                    cmt_icon = page.locator('[data-e2e="comment-icon"] button, [data-e2e="comment-icon"], button[aria-label*="comment" i], button[aria-label*="bình luận" i]').first
+                    if cmt_icon.is_visible(timeout=800):
+                        cmt_icon.click()
+                        comments_peeked += 1
+                        time.sleep(random.uniform(2.0, 3.8))
+                        try:
+                            cmt_box = page.evaluate("""
+                                () => {
+                                    const el = document.querySelector('[class*="DivCommentMain"], [data-e2e="comment-list"]')
+                                        || Array.from(document.querySelectorAll('*')).find(d => {
+                                            const cs = getComputedStyle(d);
+                                            return d.id !== 'column-list-container'
+                                                && (cs.overflowY === 'auto' || cs.overflowY === 'scroll')
+                                                && d.scrollHeight > d.clientHeight + 20;
+                                        });
+                                    if (!el) return null;
+                                    const r = el.getBoundingClientRect();
+                                    return r.width > 0 && r.height > 0 ? [r.left + r.width / 2, r.top + r.height / 2] : null;
+                                }
+                            """)
+                            if cmt_box:
+                                page.mouse.move(cmt_box[0], cmt_box[1])
+                                page.mouse.wheel(0, random.randint(250, 500))
+                            else:
+                                page.keyboard.press("PageDown")
+                        except Exception:
+                            pass
+                        time.sleep(random.uniform(1.5, 3.0))
+                        closed_cmt = False
+                        for close_sel in [
+                            'button[aria-label="exit" i]',
+                            '[data-e2e="comment-close-icon"]',
+                            '[data-e2e="browse-close"]',
+                            'button[aria-label="Close" i]',
+                            'button[aria-label="Đóng" i]',
+                        ]:
+                            try:
+                                close_btn = page.locator(close_sel).first
+                                if close_btn.is_visible(timeout=500):
+                                    close_btn.click()
+                                    closed_cmt = True
+                                    break
+                            except Exception:
+                                pass
+                        if not closed_cmt:
+                            try:
+                                page.keyboard.press("Escape")
+                            except Exception:
+                                pass
+                        time.sleep(random.uniform(0.5, 1.0))
+                except Exception:
+                    pass
+
             # Kiểm tra và đóng popup nếu xuất hiện giữa chừng
             self._dismiss_initial_overlays(page)
 
@@ -348,8 +429,9 @@ class AccountWarmupManager:
 
         log_event(
             "SUCCESS",
-            f"✅ [WARM-UP HOÀN THÀNH] Profile '{gpm_profile_id}' đã lướt xem thụ động {videos_watched} video "
-            f"trong {total_elapsed_minutes:.1f} phút. Cookie & IP Trust đã sẵn sàng cho luồng đăng bài!"
+            f"✅ [WARM-UP HOÀN THÀNH] Profile '{gpm_profile_id}' đã lướt xem {videos_watched} video "
+            f"({likes_given} likes, {comments_peeked} lượt xem cmt) trong {total_elapsed_minutes:.1f} phút. "
+            f"Cookie & IP Trust đã sẵn sàng cho luồng đăng bài!"
         )
 
         return {

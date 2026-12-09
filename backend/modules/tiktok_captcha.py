@@ -79,7 +79,34 @@ _DETECT_JS = """
         const r = img.getBoundingClientRect();
         return r.width > 20 && r.height > 20;
     });
+    const readyImgs = imgs.filter(img =>
+        img.tagName !== 'IMG' || (img.complete && img.naturalWidth > 0)
+    );
     imgs.forEach((img, i) => img.setAttribute('data-cf-cap', String(i)));
+
+    let concentricRotate = false;
+    if (imgs.length >= 2) {
+        const boxes = imgs.map(el => {
+            const r = el.getBoundingClientRect();
+            const br = (getComputedStyle(el).borderRadius || '').trim();
+            return {
+                area: r.width * r.height,
+                w: r.width,
+                h: r.height,
+                cx: r.left + r.width / 2,
+                cy: r.top + r.height / 2,
+                isCircle: br.includes('50%') || br.includes('999')
+            };
+        }).sort((a, b) => a.area - b.area);
+        const small = boxes[0];
+        const big = boxes[boxes.length - 1];
+        const ratioSmall = small.h > 0 ? small.w / small.h : 0;
+        const ratioBig = big.h > 0 ? big.w / big.h : 0;
+        const centered = Math.abs(small.cx - big.cx) < 25 && Math.abs(small.cy - big.cy) < 25;
+        if (centered && ((small.isCircle && big.isCircle) || (ratioSmall > 0.85 && ratioSmall < 1.15 && ratioBig > 0.85 && ratioBig < 1.15))) {
+            concentricRotate = true;
+        }
+    }
 
     const handle = scope.querySelector(
         '.secsdk-captcha-drag-icon, .captcha_verify_slide--button, [class*="secsdk-captcha-drag-icon"], #captcha_slide_button, [class*="captcha_verify_slide"]'
@@ -100,7 +127,7 @@ _DETECT_JS = """
 
     let kind = 'slider';
     if (phoneEmail) kind = 'unsupported';
-    else if (isRotate && imgs.length >= 2) kind = 'rotate';
+    else if ((isRotate || concentricRotate) && imgs.length >= 2) kind = 'rotate';
     else if (selectHint || (!handle && !slideHint && imgs.length >= 1 && question)) kind = (/3d|cùng hình|same shape|khối/.test(text) && !question) ? 'select3d' : 'select';
     else if (handle || slideHint) kind = 'slider';
     else if (imgs.length >= 1) kind = 'select3d';
@@ -109,7 +136,9 @@ _DETECT_JS = """
         present: true,
         kind,
         isRotate: kind === 'rotate',
+        concentricRotate,
         imageCount: imgs.length,
+        readyImages: readyImgs.length,
         question,
         text: text.slice(0, 180)
     };
@@ -146,6 +175,22 @@ def _detect(page) -> Optional[dict]:
             info["frame"] = frame
             return info
     return None
+
+
+def _detect_when_images_ready(page, wait_seconds: float = 8.0) -> Optional[dict]:
+    """Chờ ảnh captcha tải hoàn tất (naturalWidth > 0) để tránh chụp nhầm icon loading."""
+    deadline = time.monotonic() + max(0.0, wait_seconds)
+    last_info = None
+    while True:
+        info = _detect(page)
+        if not info:
+            return None
+        last_info = info
+        if info.get("kind") == "unsupported" or info.get("readyImages", 0) >= 1:
+            return info
+        if time.monotonic() >= deadline:
+            return last_info
+        time.sleep(0.4)
 
 
 def _b64_screenshot(locator) -> Optional[str]:
@@ -245,7 +290,14 @@ def _solve_slider(page, frame, solver: OMOCaptchaSolver) -> bool:
     start_x = handle_box["x"] + handle_box["width"] / 2
     start_y = handle_box["y"] + handle_box["height"] / 2
     drag_x = max(4.0, float(solution["x"]))
-    _human_drag(page, start_x, start_y, start_x + drag_x, start_y)
+    end_x = start_x + drag_x
+    log_event(
+        "INFO",
+        f"[Captcha Slider] img={image_box['width']:.0f}x{image_box['height']:.0f} "
+        f"handle=({handle_box['x']:.1f},{handle_box['y']:.1f},{handle_box['width']:.0f}x{handle_box['height']:.0f}) "
+        f"omo=({solution.get('x')},{solution.get('y')}) drag=({start_x:.1f},{start_y:.1f})->({end_x:.1f},{start_y:.1f}) dx={drag_x:.1f}px"
+    )
+    _human_drag(page, start_x, start_y, end_x, start_y)
     return True
 
 
@@ -302,7 +354,15 @@ def _solve_rotate(page, frame, solver: OMOCaptchaSolver) -> bool:
     distance = max_travel * (1.0 - ratio)
     start_x = handle_box["x"] + handle_box["width"] / 2
     start_y = handle_box["y"] + handle_box["height"] / 2
-    _human_drag(page, start_x, start_y, start_x + distance, start_y)
+    end_x = start_x + distance
+    log_event(
+        "INFO",
+        f"[Captcha Rotate] inside={inside[2]['width']:.0f}x{inside[2]['height']:.0f} "
+        f"outside={outside[2]['width']:.0f}x{outside[2]['height']:.0f} "
+        f"track_w={track_box['width']:.0f} max_travel={max_travel:.1f} ratio={ratio:.3f} "
+        f"drag=({start_x:.1f},{start_y:.1f})->({end_x:.1f},{start_y:.1f}) dx={distance:.1f}px"
+    )
+    _human_drag(page, start_x, start_y, end_x, start_y)
     return True
 
 
@@ -393,7 +453,7 @@ def try_solve_tiktok_captcha(page, max_attempts: int = 2) -> bool:
     if not page:
         return True
 
-    info = _detect(page)
+    info = _detect_when_images_ready(page, wait_seconds=8.0)
     if not info:
         return True
 
@@ -416,11 +476,15 @@ def try_solve_tiktok_captcha(page, max_attempts: int = 2) -> bool:
     if kind == "unsupported":
         log_event("WARNING", "TikTok yêu cầu xác minh điện thoại hoặc email. Bỏ qua, không tự giải.")
         return False
-    log_event("INFO", f"Phát hiện captcha TikTok ({kind_label} / {kind}). Đang gửi OMOCaptcha...")
+    log_event(
+        "INFO",
+        f"Phát hiện captcha TikTok ({kind_label} / {kind}, images={info.get('imageCount', 0)}, "
+        f"ready={info.get('readyImages', 0)}, concentric={info.get('concentricRotate', False)}). Đang gửi OMOCaptcha..."
+    )
 
     for attempt in range(1, max_attempts + 1):
         if attempt > 1:
-            info = _detect(page)
+            info = _detect_when_images_ready(page, wait_seconds=8.0)
             if not info:
                 log_event("INFO", f"Captcha TikTok ({kind_label} / {kind}) đã được giải.")
                 return True

@@ -165,7 +165,7 @@ class GPMClient:
         self._ports_lock = threading.Lock()
         self._start_lock = threading.Lock()
         self._next_start_allowed: float = 0.0
-        self._start_stagger_seconds: float = 1.25
+        self._start_stagger_seconds: float = 2.0
         self._started_profiles_lock = threading.Lock()
         self._started_profile_timestamps: Dict[str, float] = {}
 

@@ -560,6 +560,10 @@ class CreateCampaignRequest(BaseModel):
     split_provider: Optional[str] = "all"
     warmup_only: Optional[int] = 0
     warmup_duration_mins: Optional[int] = 10
+    filter_min_views_enabled: Optional[int] = 0
+    filter_min_views: Optional[int] = 5000
+    filter_max_age_days_enabled: Optional[int] = 0
+    filter_max_age_days: Optional[int] = 5
 
 class DownloadFilterSettingsRequest(BaseModel):
     min_video_duration: int = 300
@@ -3095,9 +3099,10 @@ def create_campaign(req: CreateCampaignRequest):
                 narration_enabled, narration_language, voice_gender, narration_style, disable_narration_for_shorts, keep_original_script_for_shorts, ken_burns_enabled, endcard_enabled, use_ai_images, image_style, visual_source, ai_image_model, ai_video_model, stock_provider, auto_upload,
                 tts_engine, elevenlabs_voice_id, elevenlabs_model,
                 split_source_type, split_folder, split_keywords, split_provider,
-                warmup_only, warmup_duration_mins
+                warmup_only, warmup_duration_mins,
+                filter_min_views_enabled, filter_min_views, filter_max_age_days_enabled, filter_max_age_days
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ''', (
             req.name,
             source_mode,
@@ -3169,7 +3174,11 @@ def create_campaign(req: CreateCampaignRequest):
             req.split_keywords or 'minecraft parkour, satisfying asmr, subway surfers',
             req.split_provider or 'all',
             1 if req.warmup_only else 0,
-            req.warmup_duration_mins or 10
+            req.warmup_duration_mins or 10,
+            1 if req.filter_min_views_enabled else 0,
+            max(0, int(req.filter_min_views)) if req.filter_min_views is not None else 5000,
+            1 if req.filter_max_age_days_enabled else 0,
+            max(1, int(req.filter_max_age_days)) if req.filter_max_age_days is not None else 5
         ))
         campaign_id = cursor.lastrowid
         # Persist last used download/render dirs in settings table for future campaigns
@@ -3428,7 +3437,11 @@ def update_campaign(campaign_id: int, req: CreateCampaignRequest, bg_tasks: Back
                 split_keywords = ?,
                 split_provider = ?,
                 warmup_only = ?,
-                warmup_duration_mins = ?
+                warmup_duration_mins = ?,
+                filter_min_views_enabled = ?,
+                filter_min_views = ?,
+                filter_max_age_days_enabled = ?,
+                filter_max_age_days = ?
             WHERE id = ?
         ''', (
             req.name,
@@ -3501,6 +3514,10 @@ def update_campaign(campaign_id: int, req: CreateCampaignRequest, bg_tasks: Back
             req.split_provider or 'all',
             1 if req.warmup_only else 0,
             req.warmup_duration_mins or 10,
+            1 if req.filter_min_views_enabled else 0,
+            max(0, int(req.filter_min_views)) if req.filter_min_views is not None else 5000,
+            1 if req.filter_max_age_days_enabled else 0,
+            max(1, int(req.filter_max_age_days)) if req.filter_max_age_days is not None else 5,
             campaign_id
         ))
         if req.download_dir:

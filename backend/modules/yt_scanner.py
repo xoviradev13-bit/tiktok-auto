@@ -136,6 +136,13 @@ class YouTubeKeyPool:
                     return key
             return None
 
+    def rotate_next(self) -> Optional[str]:
+        """Chuyển sang key khả dụng tiếp theo theo vòng tròn (Round-Robin)."""
+        with self._lock:
+            if len(self._keys) > 1:
+                self._current_idx = (self._current_idx + 1) % len(self._keys)
+            return self.get_active_key()
+
     def mark_key_exhausted(self, key: str, reason: str = "quotaExceeded", cooldown_hours: float = 12.0) -> Optional[str]:
         with self._lock:
             now = time.time()

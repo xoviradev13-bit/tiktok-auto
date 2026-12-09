@@ -1025,6 +1025,147 @@ class YouTubeRSSMonitor:
 
         return eff_min, eff_max, eff_shorts, eff_longform
 
+    def get_effective_campaign_video_filters(
+        self,
+        channel_id: str,
+        force_campaign_id: Optional[int] = None,
+    ) -> Tuple[Optional[int], Optional[int]]:
+        """
+        Lấy cấu hình lọc theo chiến dịch (min_views, max_age_days) cho kênh.
+        Trả về (None, None) nếu chiến dịch không bật bộ lọc tương ứng.
+        """
+        conn = get_connection()
+        camp_row = None
+        try:
+            cursor = conn.cursor()
+            if force_campaign_id:
+                cursor.execute(
+                    "SELECT filter_min_views_enabled, filter_min_views, filter_max_age_days_enabled, filter_max_age_days FROM campaigns WHERE id = ?",
+                    (force_campaign_id,),
+                )
+                camp_row = cursor.fetchone()
+            else:
+                cursor.execute(
+                    "SELECT id, channel_id, channel_ids, filter_min_views_enabled, filter_min_views, filter_max_age_days_enabled, filter_max_age_days FROM campaigns WHERE is_active = 1"
+                )
+                for r in cursor.fetchall():
+                    c_dict = dict(r)
+                    c_ch_ids = []
+                    try:
+                        c_ch_ids = json.loads(c_dict.get("channel_ids") or "[]")
+                    except Exception:
+                        pass
+                    if not c_ch_ids and c_dict.get("channel_id"):
+                        c_ch_ids = [c_dict["channel_id"]]
+                    if channel_id in c_ch_ids:
+                        camp_row = r
+                        break
+        finally:
+            conn.close()
+
+        if not camp_row:
+            return None, None
+
+        cr = dict(camp_row)
+        min_views: Optional[int] = None
+        if cr.get("filter_min_views_enabled"):
+            try:
+                v = int(cr.get("filter_min_views") if cr.get("filter_min_views") is not None else 5000)
+                if v > 0:
+                    min_views = v
+            except (TypeError, ValueError):
+                min_views = 5000
+
+        max_age_days: Optional[int] = None
+        if cr.get("filter_max_age_days_enabled"):
+            try:
+                d = int(cr.get("filter_max_age_days") if cr.get("filter_max_age_days") is not None else 5)
+                if d > 0:
+                    max_age_days = d
+            except (TypeError, ValueError):
+                max_age_days = 5
+
+        return min_views, max_age_days
+
+    @staticmethod
+    def _is_published_too_old(published_at: Optional[str], max_age_days: Optional[int]) -> Tuple[bool, Optional[float]]:
+        if not published_at or not max_age_days or max_age_days <= 0:
+            return False, None
+        try:
+            from datetime import datetime, timezone
+            raw = str(published_at).strip()
+            if raw.endswith("Z"):
+                raw = raw[:-1] + "+00:00"
+            pub_dt = datetime.fromisoformat(raw)
+            if pub_dt.tzinfo is None:
+                pub_dt = pub_dt.replace(tzinfo=timezone.utc)
+            age_days = max(0.0, (datetime.now(timezone.utc) - pub_dt).total_seconds() / 86400.0)
+            return age_days > max_age_days, age_days
+        except Exception:
+            return False, None
+
+    def fetch_video_views_batch(self, video_ids: List[str]) -> Dict[str, Optional[int]]:
+        """
+        Kiểm tra lượt xem thực tế hàng loạt (tối đa 50 video/request) qua YouTube Data API v3.
+        Tự động xoay vòng API key (round-robin) và failover khi key hết quota/lỗi.
+        """
+        results: Dict[str, Optional[int]] = {}
+        clean_ids = [vid for vid in dict.fromkeys(video_ids) if vid]
+        if not clean_ids:
+            return results
+
+        try:
+            from backend.modules.yt_scanner import yt_scanner
+        except Exception:
+            return results
+
+        key_pool = getattr(yt_scanner, "key_pool", None)
+        if not key_pool:
+            return results
+
+        for start in range(0, len(clean_ids), 50):
+            chunk = clean_ids[start:start + 50]
+            max_attempts = max(1, key_pool.total_keys)
+            key = key_pool.get_active_key()
+            for _ in range(max_attempts):
+                if not key:
+                    break
+                params = {
+                    "part": "statistics",
+                    "id": ",".join(chunk),
+                    "key": key,
+                }
+                api_url = f"https://www.googleapis.com/youtube/v3/videos?{urllib.parse.urlencode(params)}"
+                req = urllib.request.Request(api_url, headers={"User-Agent": "ClipFlow/1.0"})
+                try:
+                    with urllib.request.urlopen(req, timeout=10) as resp:
+                        data = json.loads(resp.read().decode("utf-8"))
+                    for item in data.get("items") or []:
+                        vid = item.get("id")
+                        stats = item.get("statistics") or {}
+                        vc = stats.get("viewCount")
+                        if vid is not None and vc is not None:
+                            try:
+                                results[vid] = int(vc)
+                            except (TypeError, ValueError):
+                                pass
+                    key_pool.rotate_next()
+                    break
+                except urllib.error.HTTPError as e:
+                    body = b""
+                    try:
+                        body = e.read()
+                    except Exception:
+                        pass
+                    key = yt_scanner._handle_api_error_pool(e.code, body, "videos.list", key)
+                    if not key:
+                        return results
+                except Exception as e:
+                    log_event("WARNING", f"Lỗi gọi YouTube API videos.list kiểm tra view: {e}")
+                    return results
+
+        return results
+
     def get_default_scan_cap(self) -> int:
         """Lấy giới hạn số video tải mỗi kênh của chu kỳ tự động (scan_all_monitored_channels cap)"""
         try:
@@ -1100,6 +1241,17 @@ class YouTubeRSSMonitor:
 
         ch_name = ch.get('display_name') or ch.get('title') or ""
         min_dur, max_dur, inc_shorts, inc_longform = self.get_effective_duration_limits(channel_id, force_campaign_id)
+        min_views, max_age_days = self.get_effective_campaign_video_filters(channel_id, force_campaign_id)
+
+        api_views: Dict[str, Optional[int]] = {}
+        if min_views is not None and min_views > 0 and videos:
+            candidate_ids = [
+                v["video_id"] for v in videos
+                if not self.is_video_already_downloaded(v["video_id"])
+                and not self._is_published_too_old(v.get("published_at"), max_age_days)[0]
+            ]
+            if candidate_ids:
+                api_views = self.fetch_video_views_batch(candidate_ids)
 
         # Xác định giới hạn số video tối đa tải về:
         # 1. Ưu tiên tham số max_videos được truyền trực tiếp
@@ -1131,6 +1283,22 @@ class YouTubeRSSMonitor:
 
             vid = v["video_id"]
             if not self.is_video_already_downloaded(vid):
+                too_old, age_days = self._is_published_too_old(v.get("published_at"), max_age_days)
+                if too_old:
+                    log_event("INFO", f"Bỏ qua video '{v['title']}' (đăng {age_days:.1f} ngày trước > tối đa {max_age_days} ngày) [RSS]")
+                    continue
+                if min_views is not None and min_views > 0:
+                    if vid in api_views and api_views[vid] is not None:
+                        live_views = api_views[vid]
+                        if live_views < min_views:
+                            log_event("INFO", f"Bỏ qua video '{v['title']}' ({live_views:,} views < tối thiểu {min_views:,} views) [API]")
+                            continue
+                    else:
+                        cooling, cached_views = yt_guard.is_low_views_cooling(vid, min_views)
+                        if cooling:
+                            log_event("INFO", f"Bỏ qua video '{v['title']}' ({cached_views:,} views < tối thiểu {min_views:,} views, đang cooldown)")
+                            continue
+
                 log_event("INFO", f"Phát hiện video mới từ kênh '{ch_name}': {v['title']}")
                 res = yt_downloader.download_video(
                     v["url"],
@@ -1140,7 +1308,9 @@ class YouTubeRSSMonitor:
                     min_duration=min_dur,
                     max_duration=max_dur,
                     include_shorts=inc_shorts,
-                    include_longform=inc_longform
+                    include_longform=inc_longform,
+                    min_views=min_views,
+                    max_age_days=max_age_days,
                 )
                 if isinstance(res, dict) and res.get("success"):
                     new_downloads += 1
@@ -1183,6 +1353,17 @@ class YouTubeRSSMonitor:
 
         channel_downloaded = 0
         min_dur, max_dur, inc_shorts, inc_longform = self.get_effective_duration_limits(ch_id)
+        min_views, max_age_days = self.get_effective_campaign_video_filters(ch_id)
+
+        api_views: Dict[str, Optional[int]] = {}
+        if min_views is not None and min_views > 0 and videos:
+            candidate_ids = [
+                v["video_id"] for v in videos
+                if not self.is_video_already_downloaded(v["video_id"])
+                and not self._is_published_too_old(v.get("published_at"), max_age_days)[0]
+            ]
+            if candidate_ids:
+                api_views = self.fetch_video_views_batch(candidate_ids)
 
         for v in videos:
             try:
@@ -1199,6 +1380,22 @@ class YouTubeRSSMonitor:
 
             vid = v["video_id"]
             if not self.is_video_already_downloaded(vid):
+                too_old, age_days = self._is_published_too_old(v.get("published_at"), max_age_days)
+                if too_old:
+                    log_event("INFO", f"Bỏ qua video '{v['title']}' (đăng {age_days:.1f} ngày trước > tối đa {max_age_days} ngày) [RSS]")
+                    continue
+                if min_views is not None and min_views > 0:
+                    if vid in api_views and api_views[vid] is not None:
+                        live_views = api_views[vid]
+                        if live_views < min_views:
+                            log_event("INFO", f"Bỏ qua video '{v['title']}' ({live_views:,} views < tối thiểu {min_views:,} views) [API]")
+                            continue
+                    else:
+                        cooling, cached_views = yt_guard.is_low_views_cooling(vid, min_views)
+                        if cooling:
+                            log_event("INFO", f"Bỏ qua video '{v['title']}' ({cached_views:,} views < tối thiểu {min_views:,} views, đang cooldown)")
+                            continue
+
                 log_event("INFO", f"Phát hiện video mới từ kênh '{ch_name}': {v['title']}")
                 res = yt_downloader.download_video(
                     v["url"],
@@ -1208,7 +1405,9 @@ class YouTubeRSSMonitor:
                     min_duration=min_dur,
                     max_duration=max_dur,
                     include_shorts=inc_shorts,
-                    include_longform=inc_longform
+                    include_longform=inc_longform,
+                    min_views=min_views,
+                    max_age_days=max_age_days,
                 )
                 if isinstance(res, dict) and res.get("success"):
                     channel_downloaded += 1

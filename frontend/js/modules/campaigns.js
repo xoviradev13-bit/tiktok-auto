@@ -1246,6 +1246,17 @@ async function openNewCampaignModal() {
         document.getElementById('campaignIncludeLongform'),
         minDurInput, null
     );
+    const minViewsChk = document.getElementById('campaignMinViewsEnabled');
+    if (minViewsChk) minViewsChk.checked = false;
+    const minViewsInp = document.getElementById('campaignMinViewsInput');
+    if (minViewsInp) minViewsInp.value = 5000;
+    toggleCampaignDownloadFilterInput('campaignMinViewsEnabled', 'campaignMinViewsWrap');
+
+    const maxAgeChk = document.getElementById('campaignMaxAgeDaysEnabled');
+    if (maxAgeChk) maxAgeChk.checked = false;
+    const maxAgeInp = document.getElementById('campaignMaxAgeDaysInput');
+    if (maxAgeInp) maxAgeInp.value = 5;
+    toggleCampaignDownloadFilterInput('campaignMaxAgeDaysEnabled', 'campaignMaxAgeDaysWrap');
     const maxDurInput = document.getElementById('campaignMaxDurationInput');
     if (maxDurInput) maxDurInput.value = '';
     const newCampNoSubShorts = document.getElementById('campaignDisableSubtitleForShorts');
@@ -1663,10 +1674,7 @@ function updateSelectedChannelsCount() {
 }
 
 function updateSelectedGpmCount() {
-    const checked = Array.from(document.querySelectorAll('.campaign-gpm-check:checked')).filter(b => {
-        const item = b.closest('label');
-        return item && item.style.display !== 'none';
-    });
+    const checked = document.querySelectorAll('.campaign-gpm-check:checked');
     const badge = document.getElementById('campaignSelectedGpmCount');
     if (badge) badge.textContent = `Đã chọn: ${checked.length} nick`;
 }
@@ -2026,11 +2034,8 @@ async function handleCreateCampaignSubmit(e) {
 
     const autoUpload = isWarmupOnly ? 0 : (document.getElementById('campaignAutoUploadSwitch')?.checked ? 1 : 0);
 
-    // 2. Gather Selected GPM Profiles
-    const gpmBoxes = Array.from(document.querySelectorAll('.campaign-gpm-check:checked')).filter(b => {
-        const item = b.closest('label');
-        return item && item.style.display !== 'none';
-    });
+    // 2. Gather Selected GPM Profiles (bao gồm cả các nick đang bị ẩn bởi ô tìm kiếm/bộ lọc nhóm)
+    const gpmBoxes = Array.from(document.querySelectorAll('.campaign-gpm-check:checked'));
     const selectedGpmIds = Array.from(new Set(gpmBoxes.map(b => parseInt(b.value, 10)).filter(id => !isNaN(id))));
     if ((autoUpload || isWarmupOnly) && selectedGpmIds.length === 0) {
         showToast('⚠️ Vui lòng chọn ít nhất 1 Profile nhận video / nuôi nick!', 'warning');
@@ -2162,6 +2167,10 @@ async function handleCreateCampaignSubmit(e) {
         video_duration: parseInt(document.getElementById('campaignVideoDuration')?.value, 10) || 65,
         min_video_duration: minDurVal ? parseInt(minDurVal, 10) : null,
         max_video_duration: maxDurVal ? parseInt(maxDurVal, 10) : null,
+        filter_min_views_enabled: document.getElementById('campaignMinViewsEnabled')?.checked ? 1 : 0,
+        filter_min_views: Math.max(0, parseInt(document.getElementById('campaignMinViewsInput')?.value || '5000', 10) || 0),
+        filter_max_age_days_enabled: document.getElementById('campaignMaxAgeDaysEnabled')?.checked ? 1 : 0,
+        filter_max_age_days: Math.max(1, parseInt(document.getElementById('campaignMaxAgeDaysInput')?.value || '5', 10) || 5),
         include_shorts: incShorts,
         include_longform: incLong,
         shorts_keep_original: document.getElementById('campaignShortsKeepOriginal')?.checked ? 1 : 0,
@@ -2381,6 +2390,15 @@ function applyCampaignDataToEditForm(c, defData = {}) {
     applyMinDurationState(editIncShorts, editIncLong, minDurInput, c.min_video_duration ?? null);
 
     setVal('editCampaignMaxDurationInput', (c.max_video_duration != null) ? c.max_video_duration : '');
+    const editMinViewsChk = document.getElementById('editCampaignMinViewsEnabled');
+    if (editMinViewsChk) editMinViewsChk.checked = !!c.filter_min_views_enabled;
+    setVal('editCampaignMinViewsInput', (c.filter_min_views != null) ? c.filter_min_views : 5000);
+    toggleCampaignDownloadFilterInput('editCampaignMinViewsEnabled', 'editCampaignMinViewsWrap');
+
+    const editMaxAgeChk = document.getElementById('editCampaignMaxAgeDaysEnabled');
+    if (editMaxAgeChk) editMaxAgeChk.checked = !!c.filter_max_age_days_enabled;
+    setVal('editCampaignMaxAgeDaysInput', (c.filter_max_age_days != null) ? c.filter_max_age_days : 5);
+    toggleCampaignDownloadFilterInput('editCampaignMaxAgeDaysEnabled', 'editCampaignMaxAgeDaysWrap');
     setVal('editCampaignAiModel', c.ai_model || 'default');
 
     const editVarModeSel = document.getElementById('editCampaignVariantMode');
@@ -2816,10 +2834,7 @@ function updateEditSelectedChannelsCount() {
 }
 
 function updateEditSelectedGpmCount() {
-    const checked = Array.from(document.querySelectorAll('.edit-campaign-gpm-check:checked')).filter(b => {
-        const item = b.closest('label');
-        return item && item.style.display !== 'none';
-    });
+    const checked = document.querySelectorAll('.edit-campaign-gpm-check:checked');
     const badge = document.getElementById('editCampaignSelectedGpmCount');
     if (badge) badge.textContent = `Đã chọn: ${checked.length} nick`;
 }
@@ -2913,10 +2928,7 @@ async function handleEditCampaignSubmit(e) {
 
     const autoUpload = isWarmupOnly ? 0 : (document.getElementById('editCampaignAutoUploadSwitch')?.checked ? 1 : 0);
 
-    const gpmBoxes = Array.from(document.querySelectorAll('.edit-campaign-gpm-check:checked')).filter(b => {
-        const item = b.closest('label');
-        return item && item.style.display !== 'none';
-    });
+    const gpmBoxes = Array.from(document.querySelectorAll('.edit-campaign-gpm-check:checked'));
     const selectedGpmIds = Array.from(new Set(gpmBoxes.map(b => parseInt(b.value, 10)).filter(id => !isNaN(id))));
     if ((autoUpload || isWarmupOnly) && selectedGpmIds.length === 0) {
         showToast('⚠️ Vui lòng chọn ít nhất 1 Profile nhận video / nuôi nick!', 'warning');
@@ -3047,6 +3059,10 @@ async function handleEditCampaignSubmit(e) {
         video_duration: parseInt(document.getElementById('editCampaignVideoDuration')?.value, 10) || 65,
         min_video_duration: minDurVal ? parseInt(minDurVal, 10) : null,
         max_video_duration: maxDurVal ? parseInt(maxDurVal, 10) : null,
+        filter_min_views_enabled: document.getElementById('editCampaignMinViewsEnabled')?.checked ? 1 : 0,
+        filter_min_views: Math.max(0, parseInt(document.getElementById('editCampaignMinViewsInput')?.value || '5000', 10) || 0),
+        filter_max_age_days_enabled: document.getElementById('editCampaignMaxAgeDaysEnabled')?.checked ? 1 : 0,
+        filter_max_age_days: Math.max(1, parseInt(document.getElementById('editCampaignMaxAgeDaysInput')?.value || '5', 10) || 5),
         include_shorts: editIncShorts,
         include_longform: editIncLong,
         shorts_keep_original: document.getElementById('editCampaignShortsKeepOriginal')?.checked ? 1 : 0,
@@ -3827,6 +3843,14 @@ function syncCampaignDuplicateCheckboxes(mode = 'new') {
         if (typeof updateEditSelectedGpmCount === 'function') updateEditSelectedGpmCount();
     }
 }
+function toggleCampaignDownloadFilterInput(chkId, wrapId) {
+    const chk = document.getElementById(chkId);
+    const wrap = document.getElementById(wrapId);
+    if (wrap) {
+        wrap.style.display = chk && chk.checked ? 'block' : 'none';
+    }
+}
+window.toggleCampaignDownloadFilterInput = toggleCampaignDownloadFilterInput;
 window.syncCampaignDuplicateCheckboxes = syncCampaignDuplicateCheckboxes;
 window.applyCampaignVideoFilters = applyCampaignVideoFilters;
 window.resetCampaignVideoFilters = resetCampaignVideoFilters;

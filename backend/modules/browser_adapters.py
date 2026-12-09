@@ -138,6 +138,31 @@ def normalize_cdp_target(remote_address: str) -> str:
     return f"http://{addr}"
 
 
+def _wait_for_cdp_port_ready(
+    cdp_target: str,
+    wait_seconds: float = 12.0,
+    should_abort=None,
+) -> bool:
+    """Chờ cổng DevTools (/json/version) của Chrome sẵn sàng trước khi Playwright gọi connect_over_cdp."""
+    if not cdp_target or not cdp_target.startswith("http"):
+        return True
+    import requests
+    url = f"{cdp_target.rstrip('/')}/json/version"
+    deadline = time.monotonic() + max(0.0, wait_seconds)
+    while True:
+        if should_abort is not None and should_abort():
+            raise InterruptedError("CDP port readiness wait aborted")
+        try:
+            resp = requests.get(url, timeout=1.5)
+            if resp.status_code == 200:
+                return True
+        except Exception:
+            pass
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.4)
+
+
 def connect_over_cdp_resilient(
     playwright_instance,
     remote_address: str,
@@ -148,11 +173,12 @@ def connect_over_cdp_resilient(
     max_attempts: int = 3,
     allow_restart: bool = True,
     should_abort=None,
+    port_wait_seconds: float = 12.0,
 ):
     """
-    Kết nối Playwright tới Chrome CDP với timeout ngắn (mặc định 25s thay vì 180s)
-    và tự động khởi động lại trình duyệt nếu Chrome bị treo handshake CDP.
-    Hỗ trợ `should_abort` callback để hủy ngay khi người dùng bấm Dừng Quét.
+    Kết nối Playwright tới Chrome CDP với cơ chế chờ cổng DevTools sẵn sàng,
+    timeout ngắn (mặc định 25s thay vì 180s) và tự động khởi động lại trình duyệt
+    nếu Chrome bị treo handshake CDP hoặc chết cổng (ECONNREFUSED).
     """
     cdp_target = normalize_cdp_target(remote_address)
     restarted = False
@@ -160,20 +186,24 @@ def connect_over_cdp_resilient(
     for attempt in range(1, max(1, max_attempts) + 1):
         if should_abort is not None and should_abort():
             raise InterruptedError(f"CDP connect aborted for profile {profile_id}")
+        _wait_for_cdp_port_ready(cdp_target, wait_seconds=port_wait_seconds, should_abort=should_abort)
         try:
             return playwright_instance.chromium.connect_over_cdp(cdp_target, timeout=timeout_ms)
         except Exception as cdp_err:
             if should_abort is not None and should_abort():
                 raise InterruptedError(f"CDP connect aborted for profile {profile_id}") from cdp_err
-            is_timeout = "timeout" in str(cdp_err).lower()
+            err_l = str(cdp_err).lower()
+            is_timeout = "timeout" in err_l
+            is_conn_refused = ("econnrefused" in err_l) or ("connection refused" in err_l)
             if attempt >= max_attempts:
                 raise cdp_err
 
-            if is_timeout and allow_restart and profile_id and not restarted:
+            if (is_timeout or is_conn_refused) and allow_restart and profile_id and not restarted:
                 restarted = True
+                reason = "chưa mở cổng debug (ECONNREFUSED)" if is_conn_refused else f"bị treo quá {timeout_ms // 1000}s"
                 log_event(
                     "WARNING",
-                    f"⚠️ [CDP] Kết nối CDP tới profile {profile_id} bị treo quá {timeout_ms // 1000}s. Đang tự động khởi động lại trình duyệt để phục hồi...",
+                    f"⚠️ [CDP] Kết nối CDP tới profile {profile_id} {reason}. Đang tự động khởi động lại trình duyệt để phục hồi...",
                 )
                 try:
                     new_addr = None

@@ -9,11 +9,16 @@ Supports:
 - Tiktok3DSelectObjectWebTask / TiktokSelectObjectWebTask
 """
 
+import os
+import json
 import time
 import base64
 import requests
+from datetime import datetime
+from pathlib import Path
 from typing import Dict, Any, Optional, Union, List
 
+from backend.config import LOGS_DIR
 from backend.database import log_event
 from backend.logger import get_logger
 
@@ -77,7 +82,59 @@ class OMOCaptchaSolver:
             log_event("WARNING", f"OMOCaptcha createTask ngoại lệ: {e}")
         return None
 
-    def poll_result(self, task_id: str, timeout: int = 40) -> Optional[Dict[str, Any]]:
+    @staticmethod
+    def _save_failed_captcha_debug(
+        task_id: str,
+        debug_context: Optional[Dict[str, Any]],
+        raw_response: Optional[Dict[str, Any]],
+    ) -> None:
+        """Log raw OMOCaptcha error payload, image sizes, and save failed captcha image(s) for inspection."""
+        ctx = debug_context or {}
+        t_type = ctx.get("task_type") or "unknown"
+        imgs = ctx.get("images") or []
+        byte_sizes = []
+        saved_paths = []
+        try:
+            out_dir = Path(LOGS_DIR) / "failed_captchas"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+            for idx, b64 in enumerate(imgs):
+                try:
+                    raw_bytes = base64.b64decode(b64, validate=False)
+                except Exception:
+                    raw_bytes = b""
+                byte_sizes.append(len(raw_bytes))
+                if raw_bytes:
+                    fpath = out_dir / f"failed_{ts}_{task_id}_{idx}.png"
+                    with open(fpath, "wb") as f:
+                        f.write(raw_bytes)
+                    saved_paths.append(str(fpath))
+            # Prune old debug images beyond 20 files
+            existing = sorted(out_dir.glob("failed_*.png"), key=lambda p: p.stat().st_mtime, reverse=True)
+            for old_f in existing[20:]:
+                try:
+                    old_f.unlink()
+                except Exception:
+                    pass
+        except Exception as e_save:
+            logger.debug(f"[OMOCaptcha] Could not save failed captcha image: {e_save}")
+
+        extra = f" widthView={ctx['widthView']}" if ctx.get("widthView") else ""
+        resp_str = json.dumps(raw_response, ensure_ascii=False)[:300] if raw_response is not None else "timeout"
+        msg = (
+            f"[OMOCaptcha Debug] task=#{task_id} type={t_type}{extra} "
+            f"image_bytes={byte_sizes} response={resp_str}"
+            + (f" saved={saved_paths}" if saved_paths else "")
+        )
+        logger.warning(msg)
+        log_event("WARNING", msg)
+
+    def poll_result(
+        self,
+        task_id: str,
+        timeout: int = 40,
+        debug_context: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
         """Poll getTaskResult until status is 'ready' or timeout reached."""
         start = time.time()
         while time.time() - start < timeout:
@@ -96,6 +153,7 @@ class OMOCaptchaSolver:
                     desc = data.get("errorDescription") or data.get("errorCode")
                     logger.warning(f"[OMOCaptcha] Task error: {desc}")
                     log_event("WARNING", f"OMOCaptcha getTaskResult lỗi: {desc}")
+                    self._save_failed_captcha_debug(task_id, debug_context, data)
                     return None
 
                 status = data.get("status")
@@ -104,12 +162,14 @@ class OMOCaptchaSolver:
                 elif status == "fail":
                     logger.warning("[OMOCaptcha] Task resolution failed by AI worker.")
                     log_event("WARNING", "OMOCaptcha không giải được captcha (status=fail).")
+                    self._save_failed_captcha_debug(task_id, debug_context, data)
                     return None
             except Exception as e:
                 logger.warning(f"[OMOCaptcha] Polling exception: {e}")
 
         logger.warning("[OMOCaptcha] Polling timed out waiting for result.")
         log_event("WARNING", "OMOCaptcha quá thời gian chờ kết quả.")
+        self._save_failed_captcha_debug(task_id, debug_context, None)
         return None
 
     @staticmethod
@@ -127,17 +187,23 @@ class OMOCaptchaSolver:
         if not self.api_key or not image_base64 or not width_view:
             return None
 
+        clean_b64 = self._strip_b64(image_base64)
+        w_view = int(round(width_view))
         task_id = self.create_task({
             "type": "TiktokSliderWebTask",
-            "imageBase64": self._strip_b64(image_base64),
-            "widthView": int(round(width_view)),
+            "imageBase64": clean_b64,
+            "widthView": w_view,
         })
 
         if not task_id:
             return None
 
-        logger.info(f"[OMOCaptcha] Slider task #{task_id} submitted (widthView={int(round(width_view))}). Solving...")
-        solution = self.poll_result(task_id, timeout=40)
+        logger.info(f"[OMOCaptcha] Slider task #{task_id} submitted (widthView={w_view}). Solving...")
+        solution = self.poll_result(
+            task_id,
+            timeout=40,
+            debug_context={"task_type": "TiktokSliderWebTask", "widthView": w_view, "images": [clean_b64]},
+        )
         if not isinstance(solution, dict):
             if solution is not None:
                 logger.warning(f"[OMOCaptcha] Unexpected slider solution payload: {solution}")
@@ -185,7 +251,11 @@ class OMOCaptchaSolver:
             return None
 
         logger.info(f"[OMOCaptcha] Rotate task #{task_id} submitted. Solving...")
-        solution = self.poll_result(task_id, timeout=40)
+        solution = self.poll_result(
+            task_id,
+            timeout=40,
+            debug_context={"task_type": "TiktokRotateWebTask", "images": cleaned_images},
+        )
         if not isinstance(solution, dict):
             if solution is not None:
                 logger.warning(f"[OMOCaptcha] Unexpected rotate solution payload: {solution}")

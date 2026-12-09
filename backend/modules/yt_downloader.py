@@ -233,6 +233,8 @@ class YouTubeDownloader:
         is_studio: bool = False,
         include_shorts: bool = True,
         include_longform: bool = True,
+        min_views: Optional[int] = None,
+        max_age_days: Optional[int] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Tải video/shorts YouTube chất lượng tốt nhất về thư mục local.
@@ -286,6 +288,23 @@ class YouTubeDownloader:
         except Exception:
             pass
 
+        def _extract_age_days(d: Dict[str, Any]) -> Optional[float]:
+            from datetime import datetime, timezone
+            ts = d.get('timestamp')
+            if ts is not None:
+                try:
+                    return max(0.0, (time.time() - float(ts)) / 86400.0)
+                except (TypeError, ValueError):
+                    pass
+            up_date = d.get('upload_date')
+            if up_date:
+                try:
+                    dt = datetime.strptime(str(up_date).strip(), "%Y%m%d").replace(tzinfo=timezone.utc)
+                    return max(0.0, (datetime.now(timezone.utc) - dt).total_seconds() / 86400.0)
+                except ValueError:
+                    pass
+            return None
+
         # Filter duration & video type (Shorts <= 180s vs Long-form > 180s)
         def duration_filter(info_dict, *, incomplete=False):
             # Bỏ qua livestream đang phát trực tiếp hoặc sắp diễn ra
@@ -305,6 +324,15 @@ class YouTubeDownloader:
                         return f"Thời lượng video ({dur}s) ngắn hơn mức tối thiểu ({min_duration}s)"
                     if max_duration is not None and dur > max_duration:
                         return f"Thời lượng video ({dur}s) dài hơn mức tối đa ({max_duration}s)"
+            if min_views is not None and min_views > 0:
+                views = info_dict.get('view_count')
+                if views is not None and views < min_views:
+                    yt_guard.remember_low_views(info_dict.get('id'), views)
+                    return f"Bỏ qua video ({views:,} lượt xem < tối thiểu {min_views:,})"
+            if max_age_days is not None and max_age_days > 0:
+                age_days = _extract_age_days(info_dict)
+                if age_days is not None and age_days > max_age_days:
+                    return f"Bỏ qua video cũ ({age_days:.1f} ngày > tối đa {max_age_days} ngày)"
             return None
 
         normalized_proxy = normalize_proxy_url(proxy)
@@ -461,6 +489,19 @@ class YouTubeDownloader:
                     if max_duration is not None and duration > max_duration:
                         log_event("INFO", f"Bỏ qua video '{title}' ({duration}s): dài hơn tối đa {max_duration}s")
                         return None
+
+            if min_views is not None and min_views > 0:
+                views = info.get('view_count')
+                if views is not None and views < min_views:
+                    yt_guard.remember_low_views(video_id, views)
+                    log_event("INFO", f"Bỏ qua video '{title}' ({views:,} lượt xem < tối thiểu {min_views:,})")
+                    return None
+
+            if max_age_days is not None and max_age_days > 0:
+                age_days = _extract_age_days(info)
+                if age_days is not None and age_days > max_age_days:
+                    log_event("INFO", f"Bỏ qua video '{title}' ({age_days:.1f} ngày > tối đa {max_age_days} ngày)")
+                    return None
 
             # Tìm đường dẫn file đã lưu chính xác
             downloaded_file = ydl.prepare_filename(info)

@@ -7,8 +7,9 @@ from pathlib import Path
 
 from backend.config import DATA_DIR
 
-COOLDOWN_SECONDS = 3600      # nghỉ 1 giờ sau khi bị chặn
-GEO_TTL_SECONDS = 24 * 3600  # sau 24 giờ thử lại video bị chặn vùng
+COOLDOWN_SECONDS = 3600       # nghỉ 1 giờ sau khi bị chặn
+GEO_TTL_SECONDS = 24 * 3600   # sau 24 giờ thử lại video bị chặn vùng
+LOW_VIEWS_TTL_SECONDS = 1800  # sau 30 phút kiểm tra lại video chưa đủ lượt xem
 
 _DB_PATH = Path(DATA_DIR) / "yt_guard.db"
 _lock = threading.Lock()
@@ -62,6 +63,7 @@ def _connect():
                 with conn:
                     conn.execute("CREATE TABLE IF NOT EXISTS duration (id TEXT PRIMARY KEY, seconds REAL)")
                     conn.execute("CREATE TABLE IF NOT EXISTS geo (id TEXT, ip_key TEXT, at REAL, PRIMARY KEY (id, ip_key))")
+                    conn.execute("CREATE TABLE IF NOT EXISTS low_views (id TEXT PRIMARY KEY, views INTEGER, checked_at REAL)")
             _schema_ready = True
     return sqlite3.connect(_DB_PATH, timeout=30)
 
@@ -88,3 +90,22 @@ def is_geo_blocked(video_id, ip_key):
     with closing(_connect()) as conn:
         row = conn.execute("SELECT at FROM geo WHERE id = ? AND ip_key = ?", (video_id, ip_key)).fetchone()
     return bool(row) and time.time() - row[0] < GEO_TTL_SECONDS
+
+
+def remember_low_views(video_id, views):
+    if video_id and views is not None:
+        with closing(_connect()) as conn, conn:
+            conn.execute("INSERT OR REPLACE INTO low_views VALUES (?, ?, ?)", (video_id, int(views), time.time()))
+
+
+def is_low_views_cooling(video_id, min_views, ttl_seconds=LOW_VIEWS_TTL_SECONDS):
+    if not video_id or not min_views or min_views <= 0:
+        return False, None
+    with closing(_connect()) as conn:
+        row = conn.execute("SELECT views, checked_at FROM low_views WHERE id = ?", (video_id,)).fetchone()
+    if not row:
+        return False, None
+    cached_views, checked_at = int(row[0]), float(row[1])
+    if cached_views < min_views and (time.time() - checked_at) < ttl_seconds:
+        return True, cached_views
+    return False, cached_views
