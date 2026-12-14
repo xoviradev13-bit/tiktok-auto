@@ -351,7 +351,8 @@ def _solve_rotate(page, frame, solver: OMOCaptchaSolver) -> bool:
         }
 
     max_travel = max(8.0, track_box["width"] - handle_box["width"])
-    distance = max_travel * (1.0 - ratio)
+    clamped_ratio = max(0.0, min(1.0, float(ratio)))
+    distance = max_travel * clamped_ratio
     start_x = handle_box["x"] + handle_box["width"] / 2
     start_y = handle_box["y"] + handle_box["height"] / 2
     end_x = start_x + distance

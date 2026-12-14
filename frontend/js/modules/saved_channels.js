@@ -6,6 +6,17 @@ let activeModalChannel = null;
 let savedChannelsCurrentPage = 1;
 let savedChannelsPageSize = 20;
 
+function changeSavedChannelsPageSize(val) {
+    savedChannelsPageSize = parseInt(val, 10) || 20;
+    savedChannelsCurrentPage = 1;
+    renderSavedChannelsTable();
+}
+
+function goToSavedChannelsPage(p) {
+    savedChannelsCurrentPage = parseInt(p, 10) || 1;
+    renderSavedChannelsTable();
+}
+
 async function loadSavedChannels(btn) {
     const origHtml = btn ? btn.innerHTML : '';
     if (btn) {
@@ -1715,6 +1726,8 @@ window.handleSavedFilterSubsChange = handleSavedFilterSubsChange;
 window.handleSavedFilterViewsChange = handleSavedFilterViewsChange;
 window.handleSavedHeaderSort = handleSavedHeaderSort;
 window.handleSavedSortSelectChange = handleSavedSortSelectChange;
+window.changeSavedChannelsPageSize = changeSavedChannelsPageSize;
+window.goToSavedChannelsPage = goToSavedChannelsPage;
 window.loadSavedChannels = loadSavedChannels;
 window.openChannelUrl = openChannelUrl;
 window.openCurrentChannelYouTube = openCurrentChannelYouTube;

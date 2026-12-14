@@ -1179,10 +1179,15 @@ function toggleCampaignWarmupOnly(prefix, isChecked) {
         autoUpSec.style.display = isChecked ? 'none' : 'block';
     }
 
-    // Keep the Account Selection List ALWAYS visible so user can select/view profiles to warm up!
-    const selectionWrap = document.getElementById(`${p}AccountSelectionWrap`);
-    if (selectionWrap) {
-        selectionWrap.style.display = 'block';
+    // Show Account Selection List when Warmup Only is ON or Auto-Upload is ON; otherwise hide it
+    const autoUpChecked = document.getElementById(`${p}AutoUploadSwitch`)?.checked ?? false;
+    if (typeof toggleCampaignAutoUpload === 'function') {
+        toggleCampaignAutoUpload(prefix, autoUpChecked);
+    } else {
+        const selectionWrap = document.getElementById(`${p}AccountSelectionWrap`);
+        if (selectionWrap) {
+            selectionWrap.style.display = (isChecked || autoUpChecked) ? 'block' : 'none';
+        }
     }
 
     // Dynamically update the Account Selection header text
@@ -1388,25 +1393,23 @@ async function openNewCampaignModal() {
     // 1. Concurrently fetch fresh data in parallel using Promise.all (Campaigns, Channels, Profiles, Groups, Settings)
     try {
         const [cRes, chRes, gpmRes, grpRes, defData] = await Promise.all([
-            fetchWithTimeout('/api/campaigns', {}, 6000).then(r => r.ok ? r.json() : []).catch(() => cachedCampaigns || []),
-            fetchWithTimeout('/api/youtube/channels', {}, 6000).then(r => r.ok ? r.json() : []).catch(() => modalAllSavedChannels || []),
-            fetchWithTimeout('/api/gpm/profiles', {}, 6000).then(r => r.ok ? r.json() : []).catch(() => modalAllGpmProfiles || []),
-            (!window.cachedChannelGroups || !window.cachedChannelGroups.length)
-                ? fetchWithTimeout('/api/channel-groups', {}, 6000).then(r => r.ok ? r.json() : null).catch(() => null)
-                : Promise.resolve(null),
+            fetchWithTimeout('/api/campaigns', {}, 6000).then(r => r.ok ? r.json() : null).catch(() => null),
+            fetchWithTimeout('/api/youtube/channels', {}, 6000).then(r => r.ok ? r.json() : null).catch(() => null),
+            fetchWithTimeout('/api/gpm/profiles', {}, 6000).then(r => r.ok ? r.json() : null).catch(() => null),
+            fetchWithTimeout('/api/channel-groups', {}, 6000).then(r => r.ok ? r.json() : null).catch(() => null),
             fetchWithTimeout('/api/settings/defaults', {}, 6000).then(r => r.ok ? r.json() : {}).catch(() => ({}))
         ]);
 
         if (Array.isArray(cRes)) cachedCampaigns = cRes;
-        if (Array.isArray(chRes) && chRes.length) {
+        if (Array.isArray(chRes)) {
             modalAllSavedChannels = chRes;
             window.cachedSavedChannels = chRes;
         }
-        if (Array.isArray(gpmRes) && gpmRes.length) {
+        if (Array.isArray(gpmRes)) {
             modalAllGpmProfiles = gpmRes;
             window.cachedProfiles = gpmRes;
         }
-        if (grpRes && grpRes.status === 'success' && grpRes.groups) {
+        if (grpRes && grpRes.status === 'success' && Array.isArray(grpRes.groups)) {
             window.cachedChannelGroups = grpRes.groups;
         }
 
@@ -2042,37 +2045,16 @@ async function handleCreateCampaignSubmit(e) {
         return;
     }
 
-    let safeDailyLimit = 3;
-    let cleanScheduleStr = "11:30, 18:00, 20:30";
-
-    if (autoUpload) {
-        // 1. Validate daily_limit
-        const dailyLimitInput = document.getElementById('campaignDailyLimitInput');
-        const rawDailyLimit = parseInt(dailyLimitInput?.value, 10);
-        if (isNaN(rawDailyLimit) || rawDailyLimit < 1) {
-            markInputError('campaignDailyLimitInput', 'Giới hạn video/ngày trên mỗi nick phải là số nguyên >= 1!');
-            return;
-        }
-        safeDailyLimit = Math.max(1, rawDailyLimit);
-    }
-
-    if (autoUpload || isWarmupOnly) {
-        // 2. Validate post_schedule (áp dụng cho cả chiến dịch đăng bài và Chỉ Lướt Nuôi Nick)
-        const scheduleInput = document.getElementById('campaignScheduleInput');
-        const scheduleRaw = (scheduleInput?.value || '').trim();
-        const rawSlots = scheduleRaw.split(',').map(s => s.trim()).filter(Boolean);
-        const timeRegex = /^([0-1]?[0-9]|2[0-3]):[0-5][0-9]$/;
-        const invalidSlot = rawSlots.find(s => !timeRegex.test(s));
-        if (!rawSlots.length || invalidSlot) {
-            markInputError('campaignScheduleInput', `Khung giờ không hợp lệ: "${invalidSlot || 'trống'}". Định dạng chuẩn: HH:MM`);
-            return;
-        }
-        const safeSlots = Array.from(new Set(rawSlots.map(s => {
-            const [h, m] = s.split(':');
-            return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
-        })));
-        cleanScheduleStr = safeSlots.join(', ');
-    }
+    const parsedSchedule = _parseCampaignDailyAndSchedule(
+        'campaignDailyLimitInput',
+        'campaignScheduleInput',
+        Boolean(autoUpload),
+        Boolean(autoUpload || isWarmupOnly),
+        3,
+        "11:30, 18:00, 20:30"
+    );
+    if (!parsedSchedule) return;
+    const { dailyLimit: safeDailyLimit, scheduleStr: cleanScheduleStr } = parsedSchedule;
 
     // Gather frequency & advanced options
     const freq = document.getElementById('campaignFrequencySelect')?.value || 'daily';
@@ -2568,16 +2550,10 @@ async function openEditCampaignModal(id) {
         // Concurrently fetch fresh campaign, channels, profiles and groups in parallel with strict timeout
         const [cDetail, cRes, chRes, gpmRes, grpRes, defData] = await Promise.all([
             fetchWithTimeout(`/api/campaigns/${id}`, {}, 6000).then(r => r.ok ? r.json() : null).catch(() => null),
-            fetchWithTimeout('/api/campaigns', {}, 6000).then(r => r.ok ? r.json() : []).catch(() => cachedCampaigns || []),
-            (!modalAllSavedChannels || !modalAllSavedChannels.length)
-                ? fetchWithTimeout('/api/youtube/channels', {}, 6000).then(r => r.ok ? r.json() : []).catch(() => [])
-                : Promise.resolve(modalAllSavedChannels),
-            (!modalAllGpmProfiles || !modalAllGpmProfiles.length)
-                ? fetchWithTimeout('/api/gpm/profiles', {}, 6000).then(r => r.ok ? r.json() : []).catch(() => [])
-                : Promise.resolve(modalAllGpmProfiles),
-            (!window.cachedChannelGroups || !window.cachedChannelGroups.length)
-                ? fetchWithTimeout('/api/channel-groups', {}, 6000).then(r => r.ok ? r.json() : null).catch(() => null)
-                : Promise.resolve(null),
+            fetchWithTimeout('/api/campaigns', {}, 6000).then(r => r.ok ? r.json() : null).catch(() => null),
+            fetchWithTimeout('/api/youtube/channels', {}, 6000).then(r => r.ok ? r.json() : null).catch(() => null),
+            fetchWithTimeout('/api/gpm/profiles', {}, 6000).then(r => r.ok ? r.json() : null).catch(() => null),
+            fetchWithTimeout('/api/channel-groups', {}, 6000).then(r => r.ok ? r.json() : null).catch(() => null),
             fetchWithTimeout('/api/settings/defaults', {}, 6000).then(r => r.ok ? r.json() : {}).catch(() => ({}))
         ]);
 
@@ -2588,16 +2564,16 @@ async function openEditCampaignModal(id) {
         editCampaignOriginalData = c;
         applyCampaignDataToEditForm(c, defData);
 
-        if (Array.isArray(cRes) && cRes.length) cachedCampaigns = cRes;
-        if (Array.isArray(chRes) && chRes.length) {
+        if (Array.isArray(cRes)) cachedCampaigns = cRes;
+        if (Array.isArray(chRes)) {
             modalAllSavedChannels = chRes;
             window.cachedSavedChannels = chRes;
         }
-        if (Array.isArray(gpmRes) && gpmRes.length) {
+        if (Array.isArray(gpmRes)) {
             modalAllGpmProfiles = gpmRes;
             window.cachedProfiles = gpmRes;
         }
-        if (grpRes && grpRes.status === 'success' && grpRes.groups) {
+        if (grpRes && grpRes.status === 'success' && Array.isArray(grpRes.groups)) {
             window.cachedChannelGroups = grpRes.groups;
         }
 
@@ -2935,37 +2911,16 @@ async function handleEditCampaignSubmit(e) {
         return;
     }
 
-    let safeDailyLimit = 3;
-    let cleanScheduleStr = "11:30, 18:00, 20:30";
-
-    if (autoUpload) {
-        // 1. Validate daily_limit
-        const dailyLimitInput = document.getElementById('editCampaignDailyLimitInput');
-        const rawDailyLimit = parseInt(dailyLimitInput?.value, 10);
-        if (isNaN(rawDailyLimit) || rawDailyLimit < 1) {
-            markInputError('editCampaignDailyLimitInput', 'Giới hạn video/ngày trên mỗi nick phải là số nguyên >= 1!');
-            return;
-        }
-        safeDailyLimit = Math.max(1, rawDailyLimit);
-    }
-
-    if (autoUpload || isWarmupOnly) {
-        // 2. Validate post_schedule (áp dụng cho cả chiến dịch đăng bài và Chỉ Lướt Nuôi Nick)
-        const scheduleInput = document.getElementById('editCampaignScheduleInput');
-        const scheduleRaw = (scheduleInput?.value || '').trim();
-        const rawSlots = scheduleRaw.split(',').map(s => s.trim()).filter(Boolean);
-        const timeRegex = /^([0-1]?[0-9]|2[0-3]):[0-5][0-9]$/;
-        const invalidSlot = rawSlots.find(s => !timeRegex.test(s));
-        if (!rawSlots.length || invalidSlot) {
-            markInputError('editCampaignScheduleInput', `Khung giờ không hợp lệ: "${invalidSlot || 'trống'}". Định dạng chuẩn: HH:MM`);
-            return;
-        }
-        const safeSlots = Array.from(new Set(rawSlots.map(s => {
-            const [h, m] = s.split(':');
-            return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
-        })));
-        cleanScheduleStr = safeSlots.join(', ');
-    }
+    const parsedSchedule = _parseCampaignDailyAndSchedule(
+        'editCampaignDailyLimitInput',
+        'editCampaignScheduleInput',
+        Boolean(autoUpload),
+        Boolean(autoUpload || isWarmupOnly),
+        editCampaignOriginalData?.daily_limit || 3,
+        editCampaignOriginalData?.post_schedule || "11:30, 18:00, 20:30"
+    );
+    if (!parsedSchedule) return;
+    const { dailyLimit: safeDailyLimit, scheduleStr: cleanScheduleStr } = parsedSchedule;
 
     const freq = document.getElementById('editCampaignFrequencySelect')?.value || 'daily';
     let intervalDays = 1;
@@ -3843,6 +3798,35 @@ function syncCampaignDuplicateCheckboxes(mode = 'new') {
         if (typeof updateEditSelectedGpmCount === 'function') updateEditSelectedGpmCount();
     }
 }
+function _parseCampaignDailyAndSchedule(dailyInputId, scheduleInputId, requireDaily, requireSchedule, fallbackDaily, fallbackSchedule) {
+    let dailyLimit = fallbackDaily;
+    const rawDailyLimit = parseInt(document.getElementById(dailyInputId)?.value, 10);
+    if (!isNaN(rawDailyLimit) && rawDailyLimit >= 1) {
+        dailyLimit = rawDailyLimit;
+    } else if (requireDaily) {
+        markInputError(dailyInputId, 'Giới hạn video/ngày trên mỗi nick phải là số nguyên >= 1!');
+        return null;
+    }
+
+    let scheduleStr = fallbackSchedule;
+    const scheduleRaw = (document.getElementById(scheduleInputId)?.value || '').trim();
+    const rawSlots = scheduleRaw.split(',').map(s => s.trim()).filter(Boolean);
+    const timeRegex = /^([0-1]?[0-9]|2[0-3]):[0-5][0-9]$/;
+    const invalidSlot = rawSlots.find(s => !timeRegex.test(s));
+    if (invalidSlot || (requireSchedule && !rawSlots.length)) {
+        markInputError(scheduleInputId, `Khung giờ không hợp lệ: "${invalidSlot || 'trống'}". Định dạng chuẩn: HH:MM`);
+        return null;
+    }
+    if (rawSlots.length > 0) {
+        const safeSlots = Array.from(new Set(rawSlots.map(s => {
+            const [h, m] = s.split(':');
+            return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+        })));
+        scheduleStr = safeSlots.join(', ');
+    }
+    return { dailyLimit, scheduleStr };
+}
+
 function toggleCampaignDownloadFilterInput(chkId, wrapId) {
     const chk = document.getElementById(chkId);
     const wrap = document.getElementById(wrapId);
